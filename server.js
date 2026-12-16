@@ -75,6 +75,18 @@ async function readBody(req) {
   }
 }
 
+// Webhook signatures cover the exact bytes sent, so keep the raw body.
+async function readRawBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 1_000_000) throw new HttpError(413, 'Body too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
 const send = (res, status, payload) => {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -730,6 +742,36 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
+/* ---------- Polar payments (optional) ----------
+ * Checkout links need POLAR_ACCESS_TOKEN and POLAR_PRODUCT_ID. Webhooks need
+ * POLAR_WEBHOOK_SECRET and a public HTTPS URL for /api/payments/polar/webhook.
+ * POLAR_SERVER=sandbox points at the Polar sandbox; anything else uses production.
+ */
+const polarConfig = (() => {
+  const accessToken = String(process.env.POLAR_ACCESS_TOKEN || '').trim();
+  const productId = String(process.env.POLAR_PRODUCT_ID || '').trim();
+  const webhookSecret = String(process.env.POLAR_WEBHOOK_SECRET || '').trim();
+  const successUrl = String(process.env.POLAR_SUCCESS_URL || '').trim() || null;
+  const sandbox = String(process.env.POLAR_SERVER || '').trim().toLowerCase() === 'sandbox';
+  const apiBase = String(process.env.POLAR_API_BASE || (sandbox ? 'https://sandbox-api.polar.sh' : 'https://api.polar.sh')).replace(/\/+$/, '');
+  return { accessToken, productId, webhookSecret, successUrl, sandbox, apiBase };
+})();
+const polarTouched = Boolean(polarConfig.accessToken || polarConfig.productId || polarConfig.webhookSecret);
+if (polarTouched) {
+  const missing = [];
+  if (!polarConfig.accessToken) missing.push('POLAR_ACCESS_TOKEN');
+  if (!polarConfig.productId) missing.push('POLAR_PRODUCT_ID');
+  if (!polarConfig.webhookSecret) missing.push('POLAR_WEBHOOK_SECRET');
+  if (missing.length) {
+    console.warn(`[payments] Polar is partly set. Missing: ${missing.join(', ')}`);
+  } else {
+    console.log(`[payments] Polar is on (${polarConfig.sandbox ? 'sandbox' : 'production'})`);
+  }
+  if (!process.env.ADMIN_PATH || !process.env.ADMIN_PASSWORD) {
+    console.warn('[payments] Polar needs the admin portal for orders and licences. Set ADMIN_PATH and ADMIN_PASSWORD too.');
+  }
+}
+
 // The admin portal exists only when both env vars are set. Without them this
 // module is never loaded and every admin URL behaves like an ordinary app URL.
 let adminPortal = null;
@@ -743,8 +785,10 @@ if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
         basePath: process.env.ADMIN_PATH,
         password: process.env.ADMIN_PASSWORD,
         readBody,
+        readRawBody,
         send,
         callerIp,
+        polar: polarConfig,
       });
       console.log('[admin] Admin portal is on');
     } catch (err) {
@@ -758,6 +802,7 @@ const server = http.createServer(async (req, res) => {
   const pathname = url.pathname;
 
   if (adminPortal && await adminPortal.handle(req, res, pathname)) return;
+  if (adminPortal && await adminPortal.handleWebhook(req, res, pathname)) return;
 
   if (!pathname.startsWith('/api/')) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }

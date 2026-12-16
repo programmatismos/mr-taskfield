@@ -6,10 +6,14 @@
  * configured, and the desktop bundle leaves it out. The path is a secret, but the
  * password is the lock: every admin API call needs a signed session cookie.
  *
- * An order is a record kept by hand. Marking it paid signs a licence key for the
- * customer; refunding it revokes that key and the activation it holds. Issued
- * keys are rebuilt from their stored fields (id, seats, expiry); the raw key is
- * never stored in the database.
+ * An order is a record kept by hand or paid online. Marking it paid signs a
+ * licence key for the customer; refunding it revokes that key and the activation
+ * it holds. Issued keys are rebuilt from their stored fields (id, seats, expiry);
+ * the raw key is never stored in the database.
+ *
+ * With Polar set (POLAR_ACCESS_TOKEN, POLAR_PRODUCT_ID, POLAR_WEBHOOK_SECRET), a
+ * pending order gets a hosted checkout link. Polar's signed webhooks then mark
+ * the order paid and issue its licence key, or refund and revoke it.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -25,6 +29,8 @@ const COOKIE = 'mtf_admin';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 10;
+const WEBHOOK_PATH = '/api/payments/polar/webhook';
+const WEBHOOK_TOLERANCE_SECONDS = 300;
 
 const FILES = {
   'index.html': 'text/html; charset=utf-8',
@@ -90,7 +96,7 @@ function parseText(value, max) {
   return text ? text.slice(0, max) : null;
 }
 
-export function setupAdmin({ basePath, password, readBody, send, callerIp }) {
+export function setupAdmin({ basePath, password, readBody, readRawBody, send, callerIp, polar = null }) {
   const cleanPath = String(basePath ?? '').trim().replace(/\/+$/, '');
   if (!/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(cleanPath)
     || cleanPath.length < 8
@@ -120,6 +126,10 @@ CREATE TABLE IF NOT EXISTS admin_orders (
   notes TEXT,
   status TEXT NOT NULL DEFAULT 'pending',
   licence_id TEXT,
+  provider TEXT,
+  provider_order_id TEXT,
+  checkout_id TEXT,
+  checkout_url TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   paid_at TEXT,
@@ -139,7 +149,25 @@ CREATE TABLE IF NOT EXISTS admin_licences (
 );
 
 CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
+
+CREATE TABLE IF NOT EXISTS payment_events (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  type TEXT,
+  received_at TEXT NOT NULL
+);
 `);
+
+  // Orders made before payments existed lack these columns.
+  const orderColumns = db.prepare('PRAGMA table_info(admin_orders)').all().map((c) => c.name);
+  for (const [column, decl] of [
+    ['provider', 'TEXT'],
+    ['provider_order_id', 'TEXT'],
+    ['checkout_id', 'TEXT'],
+    ['checkout_url', 'TEXT'],
+  ]) {
+    if (!orderColumns.includes(column)) db.exec(`ALTER TABLE admin_orders ADD COLUMN ${column} ${decl}`);
+  }
 
   // account.js adds this column on first account use; the overview reads it directly.
   const userColumns = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
@@ -267,6 +295,10 @@ CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
       notes: o.notes,
       status: o.status,
       licenceId: o.licence_id,
+      provider: o.provider ?? null,
+      providerOrderId: o.provider_order_id ?? null,
+      checkoutId: o.checkout_id ?? null,
+      checkoutUrl: o.checkout_url ?? null,
       createdAt: o.created_at,
       updatedAt: o.updated_at,
       paidAt: o.paid_at,
@@ -317,6 +349,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
     return tx(() => {
       const order = getOrder(id);
       if (order.status !== 'paid') throw new HttpError(400, 'Only a paid order can be refunded');
+      if (order.provider === 'polar') throw new HttpError(400, 'Refund this order in Polar. Its webhook marks the order refunded and revokes the key.');
       const stamp = now();
       db.prepare(`UPDATE admin_orders SET status = 'refunded', refunded_at = ?, updated_at = ? WHERE id = ?`).run(stamp, stamp, id);
       if (order.licence_id) revokeLicenceRow(order.licence_id, 'refund');
@@ -327,6 +360,239 @@ CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
     const order = getOrder(id);
     if (order.status !== 'pending') throw new HttpError(400, 'Only a pending order can be cancelled. Refund a paid order instead.');
     db.prepare("UPDATE admin_orders SET status = 'cancelled', updated_at = ? WHERE id = ?").run(now(), id);
+  }
+
+  /* ---------- Polar payments ---------- */
+
+  const polarCheckoutOn = () => Boolean(polar?.accessToken && polar?.productId);
+  const polarWebhookOn = () => Boolean(polar?.webhookSecret);
+
+  async function createCheckout(id) {
+    if (!polarCheckoutOn()) {
+      throw new HttpError(400, 'Polar checkout is not set. Set POLAR_ACCESS_TOKEN and POLAR_PRODUCT_ID.');
+    }
+    const order = getOrder(id);
+    if (order.status !== 'pending') throw new HttpError(400, `This order is ${order.status} and cannot take a new payment link`);
+    if (!(order.amount_cents > 0)) throw new HttpError(400, 'The order amount must be more than zero to make a payment link');
+    const body = {
+      products: [polar.productId],
+      customer_email: order.customer_email,
+      prices: {
+        [polar.productId]: [{
+          amount_type: 'fixed',
+          price_amount: order.amount_cents,
+          price_currency: order.currency.toLowerCase(),
+        }],
+      },
+      metadata: {
+        order_id: order.id,
+        seats: String(order.seats),
+        ...(order.expires_at ? { expires_at: order.expires_at } : {}),
+      },
+    };
+    if (order.customer_name) body.customer_name = order.customer_name;
+    if (polar.successUrl) body.success_url = polar.successUrl;
+    let response;
+    try {
+      response = await fetch(`${polar.apiBase}/v1/checkouts/`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${polar.accessToken}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (err) {
+      throw new HttpError(502, `Could not reach Polar: ${err.message}`);
+    }
+    let data = {};
+    try { data = await response.json(); } catch { /* not JSON */ }
+    if (!response.ok || typeof data?.url !== 'string') {
+      const detail = typeof data?.detail === 'string'
+        ? data.detail
+        : (data?.error_description || data?.error || data?.detail?.[0]?.msg || '');
+      throw new HttpError(502, `Polar did not create the checkout (${response.status})${detail ? `: ${detail}` : ''}`);
+    }
+    const stamp = now();
+    db.prepare("UPDATE admin_orders SET provider = 'polar', checkout_id = ?, checkout_url = ?, updated_at = ? WHERE id = ?")
+      .run(String(data.id ?? ''), data.url, stamp, id);
+    return { checkoutUrl: data.url, checkoutId: String(data.id ?? '') };
+  }
+
+  function findOrderForProvider(data) {
+    const meta = data && typeof data.metadata === 'object' && data.metadata ? data.metadata : {};
+    if (typeof meta.order_id === 'string' && meta.order_id) {
+      const byId = db.prepare('SELECT * FROM admin_orders WHERE id = ?').get(meta.order_id);
+      if (byId) return byId;
+    }
+    if (data?.id) {
+      const byProvider = db.prepare('SELECT * FROM admin_orders WHERE provider_order_id = ?').get(String(data.id));
+      if (byProvider) return byProvider;
+    }
+    if (data?.checkout_id) {
+      const byCheckout = db.prepare('SELECT * FROM admin_orders WHERE checkout_id = ?').get(String(data.checkout_id));
+      if (byCheckout) return byCheckout;
+    }
+    return null;
+  }
+
+  // A payment from a Polar checkout link not made by this portal still gets an order and a key.
+  function orderFromProvider(data) {
+    const meta = data && typeof data.metadata === 'object' && data.metadata ? data.metadata : {};
+    const email = String(data?.customer?.email ?? '').trim().toLowerCase();
+    if (!EMAIL.test(email) || email.length > 254) return null;
+    let seats = 1;
+    try { seats = parseSeats(meta.seats ?? data.seats ?? 1); } catch { seats = 1; }
+    let expiresAt = null;
+    try { expiresAt = parseExpiry(meta.expires_at ?? ''); } catch { expiresAt = null; }
+    const currency = /^[A-Z]{3}$/.test(String(data?.currency ?? '').toUpperCase()) ? String(data.currency).toUpperCase() : 'USD';
+    const total = Number(data?.total_amount);
+    const amountCents = Number.isFinite(total) && total >= 0 ? Math.round(total) : 0;
+    const name = String(data?.customer?.name ?? data?.billing_name ?? '').trim().slice(0, 120) || null;
+    const id = `ord-${randomUUID()}`;
+    const stamp = now();
+    db.prepare(`INSERT INTO admin_orders
+      (id, customer_email, customer_name, seats, amount_cents, currency, expires_at, notes, status, provider, provider_order_id, checkout_id, created_at, updated_at, paid_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      id, email, name, seats, amountCents, currency, expiresAt, 'Paid via Polar', 'paid',
+      'polar', data?.id ? String(data.id) : null, data?.checkout_id ? String(data.checkout_id) : null,
+      stamp, stamp, stamp,
+    );
+    const licence = insertLicence({ customer_email: email, seats, expires_at: expiresAt, order_id: id });
+    db.prepare('UPDATE admin_orders SET licence_id = ? WHERE id = ?').run(licence.id, id);
+    return id;
+  }
+
+  function applyProviderPaid(data) {
+    let order = findOrderForProvider(data);
+    if (!order) {
+      if (!orderFromProvider(data)) {
+        console.warn(`[payments] Polar order ${data?.id ?? '?'} has no valid customer email; no licence was issued`);
+      }
+      return;
+    }
+    order = db.prepare('SELECT * FROM admin_orders WHERE id = ?').get(order.id);
+    const providerOrderId = data?.id ? String(data.id) : null;
+    const checkoutId = data?.checkout_id ? String(data.checkout_id) : null;
+    if (order.status === 'paid') {
+      db.prepare(`UPDATE admin_orders SET provider = 'polar',
+        provider_order_id = COALESCE(?, provider_order_id), checkout_id = COALESCE(?, checkout_id), updated_at = ? WHERE id = ?`)
+        .run(providerOrderId, checkoutId, now(), order.id);
+      return;
+    }
+    if (order.status === 'refunded') return;
+    const licence = insertLicence({
+      customer_email: order.customer_email,
+      seats: order.seats,
+      expires_at: order.expires_at,
+      order_id: order.id,
+    });
+    const stamp = now();
+    db.prepare(`UPDATE admin_orders SET status = 'paid', licence_id = ?, provider = 'polar',
+      provider_order_id = ?, checkout_id = COALESCE(?, checkout_id), paid_at = ?, updated_at = ? WHERE id = ?`)
+      .run(licence.id, providerOrderId, checkoutId, stamp, stamp, order.id);
+  }
+
+  function applyProviderRefunded(data) {
+    const order = findOrderForProvider(data);
+    if (!order) {
+      console.warn(`[payments] Refund for unknown Polar order ${data?.id ?? '?'}`);
+      return;
+    }
+    if (order.status !== 'paid') return;
+    const total = Number(data?.total_amount);
+    const refunded = Number(data?.refunded_amount);
+    const full = data?.status === 'refunded'
+      || (Number.isFinite(total) && total > 0 && Number.isFinite(refunded) && refunded >= total);
+    if (!full) {
+      console.log(`[payments] Partial refund on order ${order.id}; its licence stays active`);
+      return;
+    }
+    const stamp = now();
+    db.prepare(`UPDATE admin_orders SET status = 'refunded', provider = 'polar',
+      provider_order_id = COALESCE(?, provider_order_id), refunded_at = ?, updated_at = ? WHERE id = ?`)
+      .run(data?.id ? String(data.id) : null, stamp, stamp, order.id);
+    if (order.licence_id) revokeLicenceRow(order.licence_id, 'refund');
+  }
+
+  function webhookKeys(secret) {
+    const keys = [];
+    if (secret.startsWith('whsec_')) {
+      const standard = Buffer.from(secret.slice(6), 'base64');
+      if (standard.length) keys.push(standard);
+    }
+    // Secrets made before Polar moved to Standard Webhooks use the full string as the key.
+    keys.push(Buffer.from(secret, 'utf8'));
+    return keys;
+  }
+
+  function validWebhookSignature(headers, rawBody) {
+    const id = headers['webhook-id'];
+    const timestamp = headers['webhook-timestamp'];
+    const signatureHeader = headers['webhook-signature'];
+    if (typeof id !== 'string' || !id || typeof timestamp !== 'string' || !timestamp
+      || typeof signatureHeader !== 'string' || !signatureHeader) return false;
+    const when = Number(timestamp);
+    if (!Number.isFinite(when) || Math.abs(Math.floor(Date.now() / 1000) - when) > WEBHOOK_TOLERANCE_SECONDS) return false;
+    const signed = Buffer.concat([Buffer.from(`${id}.${timestamp}.`, 'utf8'), rawBody]);
+    const given = signatureHeader.split(/\s+/).map((part) => {
+      const comma = part.indexOf(',');
+      return comma > 0 && part.slice(0, comma) === 'v1' ? part.slice(comma + 1) : null;
+    }).filter(Boolean);
+    if (!given.length) return false;
+    for (const key of webhookKeys(polar.webhookSecret)) {
+      const expected = createHmac('sha256', key).update(signed).digest('base64');
+      for (const sig of given) {
+        const a = Buffer.from(sig);
+        const b = Buffer.from(expected);
+        if (a.length === b.length && timingSafeEqual(a, b)) return true;
+      }
+    }
+    return false;
+  }
+
+  async function handleWebhook(req, res, pathname) {
+    if (pathname !== WEBHOOK_PATH) return false;
+    if (!polarWebhookOn()) return false;
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' }).end('Method not allowed');
+      return true;
+    }
+    try {
+      const rawBody = await readRawBody(req);
+      if (!validWebhookSignature(req.headers, rawBody)) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end('Invalid signature');
+        return true;
+      }
+      let event;
+      try {
+        event = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('Body must be JSON');
+        return true;
+      }
+      const type = String(event?.type ?? '');
+      const eventId = String(req.headers['webhook-id'] || '');
+      if (type === 'order.paid' || type === 'order.refunded') {
+        tx(() => {
+          if (db.prepare('SELECT 1 AS seen FROM payment_events WHERE id = ?').get(eventId)) return;
+          const data = event.data ?? {};
+          if (type === 'order.paid') applyProviderPaid(data);
+          else applyProviderRefunded(data);
+          db.prepare('INSERT INTO payment_events (id, provider, type, received_at) VALUES (?,?,?,?)')
+            .run(eventId, 'polar', type, now());
+        });
+      }
+      res.writeHead(202).end();
+      return true;
+    } catch (err) {
+      console.error('[payments] Polar webhook failed:', err);
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('Webhook failed');
+      else res.end();
+      return true;
+    }
   }
 
   function issueLicence(body) {
@@ -397,7 +663,18 @@ CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
       };
     });
 
-    return { orders, licences, accounts };
+    return {
+      orders,
+      licences,
+      accounts,
+      payments: {
+        polar: {
+          checkout: polarCheckoutOn(),
+          webhook: polarWebhookOn(),
+          sandbox: Boolean(polar?.sandbox),
+        },
+      },
+    };
   }
 
   /* ---------- HTTP ---------- */
@@ -440,12 +717,17 @@ CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
       return send(res, 200, overview());
     }
 
+    let m;
     if (rest === '/api/orders' && method === 'POST') {
       const order = createOrder((await readBody(req)) ?? {});
       return send(res, 201, { ok: true, order });
     }
 
-    let m;
+    if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/checkout$/.exec(rest))) {
+      const checkout = await createCheckout(decodeURIComponent(m[1]));
+      return send(res, 200, { ok: true, ...checkout });
+    }
+
     if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/(pay|refund|cancel)$/.exec(rest))) {
       const id = decodeURIComponent(m[1]);
       if (m[2] === 'pay') markOrderPaid(id);
@@ -517,5 +799,5 @@ CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
     }
   }
 
-  return { basePath: base, handle };
+  return { basePath: base, handle, handleWebhook };
 }
