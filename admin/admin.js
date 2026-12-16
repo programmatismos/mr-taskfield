@@ -90,15 +90,15 @@ function ordersView(data) {
       <td class="num">${esc(o.seats)}</td>
       <td class="num">${esc(money(o.amountCents, o.currency))}</td>
       <td>${esc(fmtDate(o.expiresAt))}</td>
-      <td>${badge(o.status)}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small">via Polar</span>' : ''}${o.emailSentAt ? '<br><span class="muted small">Key emailed</span>' : (emailOn && o.status === 'paid' && o.emailError ? '<br><span class="muted small">Email failed</span>' : '')}</td>
+      <td>${badge(o.status)}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small status-note">via Polar</span>' : ''}${o.emailSentAt ? '<br><span class="muted small status-note">Key emailed</span>' : (emailOn && o.status === 'paid' && o.emailError ? '<br><span class="muted small status-note">Email failed</span>' : '')}</td>
       <td class="key-cell">${keyCell(o.licence)}</td>
-      <td class="actions-cell">${actions}</td>
+      <td class="actions-cell"><div class="cell-actions">${actions}</div></td>
     </tr>`;
   }).join('');
 
   return `<form class="card grid-form" data-form="new-order">
       <h2>New order</h2>
-      ${polarOn ? `<p class="wide muted small">Add the order, then use "Polar payment link" to create a checkout link for the customer. Payment marks the order paid and issues the key by itself${emailOn ? ' and emails it to the customer' : ''}.</p>` : ''}
+      ${polarOn ? `<p class="wide muted small">Add the order, then use "Polar payment link" to create a checkout link for the customer. Payment marks the order paid${emailOn ? ', issues the key and emails it to the customer.' : ' and issues the key by itself.'}</p>` : ''}
       <label>Customer email <input name="customerEmail" type="email" required></label>
       <label>Seats <input name="seats" type="number" min="1" max="100" value="1" required></label>
       <label>Amount <input name="amount" type="number" min="0" step="0.01" value="0" required></label>
