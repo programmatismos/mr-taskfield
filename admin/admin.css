@@ -103,7 +103,7 @@ button.small { height: 26px; padding: 0 8px; font-size: 12px; }
 }
 .grid-form h2 { grid-column: 1 / -1; margin-bottom: 2px; }
 .grid-form .wide { grid-column: 1 / -1; }
-.grid-form .actions { display: flex; justify-content: flex-start; }
+.grid-form .actions { display: flex; justify-content: flex-start; gap: 6px; }
 
 .notice {
   margin: 0 0 12px;
@@ -129,6 +129,10 @@ button.small { height: 26px; padding: 0 8px; font-size: 12px; }
 .attention-list li > span:first-child { min-width: 0; }
 .attn-error { display: inline-block; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .attention-recent { margin: 10px 0 0; }
+
+.edit-row td { background: #fafbfc; }
+.edit-form { padding: 2px 0; }
+.edit-form input:disabled { background: var(--neutral-bg); color: var(--muted); }
 
 .table-wrap {
   background: var(--surface);

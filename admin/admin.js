@@ -1,4 +1,4 @@
-const state = { signedIn: null, data: null, tab: 'orders', error: '', message: '' };
+const state = { signedIn: null, data: null, tab: 'orders', editing: null, error: '', message: '' };
 
 const app = document.getElementById('app');
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -94,6 +94,30 @@ function attentionView(data) {
     </div>`;
 }
 
+function editRow(o) {
+  const paid = o.status === 'paid';
+  const dis = paid ? ' disabled' : '';
+  const expires = o.expiresAt ? String(o.expiresAt).slice(0, 10) : '';
+  const amount = (Number(o.amountCents) / 100).toFixed(2);
+  return `<tr class="edit-row"><td colspan="8">
+    <form class="grid-form edit-form" data-form="edit-order" data-id="${esc(o.id)}">
+      <h2>Edit order</h2>
+      ${paid ? '<p class="wide muted small">Seats, amount, currency and expiry are part of the licence key, so they stay fixed on a paid order. To change them, refund this order and make a new one. If you change the email, you can then send the key to the new address.</p>' : ''}
+      <label>Customer email <input name="customerEmail" type="email" required value="${esc(o.customerEmail)}"></label>
+      <label>Customer name (optional) <input name="customerName" maxlength="120" value="${esc(o.customerName ?? '')}"></label>
+      <label>Seats <input name="seats" type="number" min="1" max="100" required value="${esc(o.seats)}"${dis}></label>
+      <label>Amount <input name="amount" type="number" min="0" step="0.01" required value="${esc(amount)}"${dis}></label>
+      <label>Currency <input name="currency" maxlength="3" required value="${esc(o.currency)}"${dis}></label>
+      <label>Licence expires (optional) <input name="expiresAt" type="date" value="${esc(expires)}"${dis}></label>
+      <label class="wide">Notes (optional) <input name="notes" maxlength="1000" value="${esc(o.notes ?? '')}"></label>
+      <div class="wide actions">
+        <button class="primary" type="submit">Save changes</button>
+        <button type="button" data-action="edit-cancel">Cancel</button>
+      </div>
+    </form>
+  </td></tr>`;
+}
+
 function ordersView(data) {
   const polarOn = Boolean(data.payments?.polar?.checkout);
   const emailOn = Boolean(data.payments?.email);
@@ -107,6 +131,7 @@ function ordersView(data) {
       }
       if (o.checkoutUrl) actions += `<button type="button" class="small" data-copy="${esc(o.checkoutUrl)}">Copy payment link</button>`;
       if (polarOn && o.checkoutUrl) actions += `<button type="button" class="small" data-action="check-order" data-id="${esc(o.id)}">Check Polar now</button>`;
+      actions += `<button type="button" class="small" data-action="edit-order" data-id="${esc(o.id)}">Edit</button>`;
     } else if (o.status === 'paid') {
       actions = o.provider === 'polar'
         ? '<span class="muted small">Refund in Polar; the key revokes by itself</span>'
@@ -114,6 +139,7 @@ function ordersView(data) {
       if (emailOn && o.licence && o.licence.status === 'active') {
         actions += `<button type="button" class="small" data-action="email-order" data-id="${esc(o.id)}">${o.emailSentAt ? 'Resend key' : 'Email key'}</button>`;
       }
+      actions += `<button type="button" class="small" data-action="edit-order" data-id="${esc(o.id)}">Edit</button>`;
     }
     let emailNote = '';
     if (o.emailSentAt) emailNote += '<br><span class="muted small status-note">Key emailed</span>';
@@ -121,7 +147,7 @@ function ordersView(data) {
       const label = o.emailSentAt ? 'Resend failed' : 'Email failed';
       emailNote += `<br><span class="muted small status-note" title="${esc(o.emailError)}">${label}</span>`;
     }
-    return `<tr>
+    const row = `<tr>
       <td>${esc(fmtDateTime(o.createdAt))}</td>
       <td>${esc(o.customerEmail)}${o.customerName ? `<br><span class="muted small">${esc(o.customerName)}</span>` : ''}${o.notes ? `<br><span class="muted small">${esc(o.notes)}</span>` : ''}</td>
       <td class="num">${esc(o.seats)}</td>
@@ -131,6 +157,7 @@ function ordersView(data) {
       <td class="key-cell">${keyCell(o.licence)}</td>
       <td class="actions-cell"><div class="cell-actions">${actions}</div></td>
     </tr>`;
+    return state.editing === o.id && (o.status === 'pending' || o.status === 'paid') ? row + editRow(o) : row;
   }).join('');
 
   return `${attentionView(data)}<form class="card grid-form" data-form="new-order">
@@ -251,6 +278,13 @@ document.addEventListener('submit', (event) => {
     run(async () => { await api('login', { method: 'POST', body: { password: data.password } }); }, 'Signed in.');
   } else if (kind === 'new-order') {
     run(async () => { await api('orders', { method: 'POST', body: data }); }, 'Order added.');
+  } else if (kind === 'edit-order') {
+    const orderId = form.dataset.id;
+    run(async () => {
+      const res = await api(`orders/${encodeURIComponent(orderId)}`, { method: 'PATCH', body: data });
+      state.editing = null;
+      return res;
+    }, (res) => (res?.emailCleared ? 'Order updated. Use Email key or Resend key to send the key to the new address.' : 'Order updated.'));
   } else if (kind === 'new-licence') {
     run(async () => { await api('licences', { method: 'POST', body: data }); }, 'Licence issued.');
   }
@@ -260,6 +294,7 @@ document.addEventListener('click', (event) => {
   const tab = event.target.closest('[data-tab]');
   if (tab) {
     state.tab = tab.dataset.tab;
+    state.editing = null;
     state.error = '';
     state.message = '';
     render();
@@ -289,6 +324,16 @@ document.addEventListener('click', (event) => {
     run(async () => { await api(`orders/${enc}/checkout`, { method: 'POST', body: {} }); }, 'Payment link created. Copy it and send it to the customer.');
   } else if (action === 'email-order') {
     run(async () => api(`orders/${enc}/email`, { method: 'POST', body: {} }), (res) => (res?.sent ? 'Licence key emailed to the customer.' : 'No email was sent.'));
+  } else if (action === 'edit-order') {
+    state.editing = id;
+    state.error = '';
+    state.message = '';
+    render();
+  } else if (action === 'edit-cancel') {
+    state.editing = null;
+    state.error = '';
+    state.message = '';
+    render();
   } else if (action === 'check-order') {
     run(async () => api(`orders/${enc}/check`, { method: 'POST', body: {} }), (res) => {
       if (res?.state === 'paid') return res.issued ? 'Polar shows this order paid. The key was issued.' : 'Polar shows this order paid.';

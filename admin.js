@@ -383,6 +383,75 @@ CREATE TABLE IF NOT EXISTS payment_events (
     db.prepare("UPDATE admin_orders SET status = 'cancelled', updated_at = ? WHERE id = ?").run(now(), id);
   }
 
+  // Fix a typo or change details on a pending or paid order. On a paid order the
+  // seats, amount, currency and expiry stay fixed: they are part of the licence
+  // key. Changing the email also moves the licence email address, clears the old
+  // email state, and lets the key be emailed to the new address.
+  function updateOrder(id, body = {}) {
+    return tx(() => {
+      const order = getOrder(id);
+      if (order.status !== 'pending' && order.status !== 'paid') {
+        throw new HttpError(400, `This order is ${order.status}; only a pending or paid order can be edited`);
+      }
+      const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
+      const sets = [];
+      const args = [];
+      let newEmail = order.customer_email;
+      let emailChanged = false;
+      if (has('customerEmail')) {
+        newEmail = parseEmail(body.customerEmail);
+        if (newEmail !== order.customer_email) {
+          emailChanged = true;
+          sets.push('customer_email = ?');
+          args.push(newEmail);
+        }
+      }
+      if (has('customerName')) { sets.push('customer_name = ?'); args.push(parseText(body.customerName, 120)); }
+      if (has('notes')) { sets.push('notes = ?'); args.push(parseText(body.notes, 1000)); }
+
+      const keyFields = [];
+      if (has('seats')) {
+        const seats = parseSeats(body.seats);
+        if (seats !== order.seats) keyFields.push(['seats', seats]);
+      }
+      if (has('amount')) {
+        const cents = parseCents(body.amount);
+        if (cents !== order.amount_cents) keyFields.push(['amount_cents', cents]);
+      }
+      if (has('currency')) {
+        const currency = parseCurrency(body.currency);
+        if (currency !== order.currency) keyFields.push(['currency', currency]);
+      }
+      if (has('expiresAt')) {
+        const expiresAt = parseExpiry(body.expiresAt);
+        if (expiresAt !== order.expires_at) keyFields.push(['expires_at', expiresAt]);
+      }
+      if (keyFields.length) {
+        if (order.status === 'paid') {
+          throw new HttpError(400, 'Seats, amount, currency and expiry are part of the licence key, so they stay fixed on a paid order. Refund this order and make a new one to change them.');
+        }
+        for (const [column, value] of keyFields) { sets.push(`${column} = ?`); args.push(value); }
+      }
+
+      let emailCleared = false;
+      if (order.status === 'paid' && emailChanged) {
+        // The next key email goes to the new address, so start with a clean state
+        // and a new Resend idempotency key.
+        sets.push('email_sent_at = NULL', 'email_error = NULL', 'email_claim_at = NULL', 'email_claim_key = NULL');
+        emailCleared = true;
+      }
+      if (!sets.length) return { changed: false, emailCleared: false };
+      const stamp = now();
+      sets.push('updated_at = ?');
+      args.push(stamp, id);
+      db.prepare(`UPDATE admin_orders SET ${sets.join(', ')} WHERE id = ?`).run(...args);
+      if (order.status === 'paid' && emailChanged && order.licence_id) {
+        db.prepare('UPDATE admin_licences SET customer_email = ? WHERE id = ?').run(newEmail, order.licence_id);
+      }
+      return { changed: true, emailCleared };
+    });
+  }
+
   /* ---------- Polar payments ---------- */
 
   const polarCheckoutOn = () => Boolean(polar?.accessToken && polar?.productId);
@@ -995,6 +1064,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
 
     if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/check$/.exec(rest))) {
       const result = await checkOrderWithPolar(decodeURIComponent(m[1]));
+      return send(res, 200, { ok: true, ...result });
+    }
+
+    if (method === 'PATCH' && (m = /^\/api\/orders\/([^/]+)$/.exec(rest))) {
+      const result = updateOrder(decodeURIComponent(m[1]), (await readBody(req)) ?? {});
       return send(res, 200, { ok: true, ...result });
     }
 

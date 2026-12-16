@@ -52,13 +52,34 @@ npm start
 
 Open `http://127.0.0.1:4178/your-secret-path/` and sign in with the password.
 The Orders tab records orders by hand; marking an order paid issues its licence
-key. With Polar connected (see below), a pending order can also get a hosted
-payment link, and payment issues the key by itself. Refunding an order or
+key. Pending and paid orders have an **Edit** button to fix a typo in the
+customer email or change the name or notes. On a pending order you can also
+change the seats, amount, currency and expiry. On a paid order those stay fixed
+because they are part of the licence key; changing the email also lets you send
+the key to the new address. With Polar connected (see below), a pending order
+can also get a hosted payment link, and payment issues the key by itself. Refunding an order or
 revoking a key blocks that key and deactivates it. The Licences tab issues and
 revokes keys directly. The Accounts tab lists accounts and their active
 licences. Without the env vars, the admin routes do not exist and the URL shows
 the normal app. Put the server behind HTTPS before you use the portal on the
 internet.
+
+### Back up the admin data
+
+The app's export file (Settings -> Export, `GET /api/export`) holds only one
+account's fields, tasks, steps, notes and links. It does not hold orders,
+licences, payment events or any other admin table. Keep it that way: customers
+can download their own export, so admin data must never be in it.
+
+To back up orders, licences and payment events, copy the SQLite file. Stop the
+server first, then copy `app.db` from the data folder. The folder is `DATA_DIR`
+if set, or `data/` next to the server by default. Settings shows the full file
+path as `dataFile`. If `app.db-wal` and `app.db-shm` sit beside the file, copy
+them too, or run `sqlite3 app.db ".backup backup.db"` if the server must stay
+up.
+
+To restore, stop the server, put the copied file back as `app.db`, remove any
+old `app.db-wal` and `app.db-shm`, then start the server.
 
 ## Payments with Polar
 
