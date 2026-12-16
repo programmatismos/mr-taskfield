@@ -1,0 +1,27 @@
+{
+  "name": "mr-taskfield",
+  "version": "0.0.2",
+  "private": true,
+  "description": "Mr. TaskField — Always knows what’s next.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "desktop:prep": "node scripts/desktop-prep.mjs",
+    "desktop:dev": "node scripts/desktop-prep.mjs && tauri dev",
+    "desktop:build": "node scripts/desktop-prep.mjs && tauri build",
+    "desktop:release": "node scripts/desktop-prep.mjs && tauri build --config src-tauri/tauri.updater.conf.json",
+    "desktop:latest-json": "node scripts/publish-release.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.1"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "dependencies": {
+    "cytoscape": "^3.35.1",
+    "cytoscape-klay": "^3.1.4",
+    "klayjs": "^0.4.1"
+  }
+}

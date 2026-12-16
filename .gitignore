@@ -1,0 +1,11 @@
+node_modules/
+src-tauri/target/
+src-tauri/binaries/
+src-tauri/gen/
+desktop/app/
+data/
+release/
+.freebuff/
+.cloud-attachments/
+*.log
+/*.png

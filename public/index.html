@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mr. TaskField</title>
+  <meta name="description" content="Mr. TaskField — Always knows what’s next.">
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script>
+    // Same key as js/theme.js: applied before the first paint so a dark reload does not flash white.
+    try {
+      var savedTheme = localStorage.getItem('fields.theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+    } catch (e) { /* storage blocked: stay light */ }
+  </script>
+</head>
+<body>
+  <div id="app" class="app"></div>
+  <div id="overlay"></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

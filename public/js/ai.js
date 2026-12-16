@@ -1,0 +1,510 @@
+import {
+  aiApi, api, fieldOf, taskOf, openTasks, dependsOnOf, dependentsOf, isOpen, blockedInfo, stepProgress,
+  formatDateTime, formatDuration, HORIZONS,
+} from './store.js';
+import { esc, toast, openDialog } from './ui.js';
+import { icon, ATTRS } from './icons.js';
+import { form, applyAiDraft } from './task-form.js';
+
+const PLACEHOLDER = 'Optional: say what matters. For example: ring the plumber about the leak, half an hour, urgent, before Thursday';
+const REMINDER_LABELS = {
+  off: 'No reminder',
+  due_time: 'At the due time',
+  before_1h: '1 hour before',
+  before_1d: '1 day before',
+};
+
+const short = (value, max = 240) => {
+  const text = String(value ?? '').trim();
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+};
+
+/** Add the new text under the old one when the person chose that, otherwise replace it. */
+const merge = (current, next, mode) => (mode === 'add' && String(current ?? '').trim()
+  ? `${String(current).trim()}\n\n${String(next).trim()}`
+  : next);
+
+/** Open tasks that could block this one; this task and its current blockers are left out. */
+function dependencyCandidates(currentId, fieldId) {
+  const taken = new Set(currentId ? dependsOnOf(currentId) : []);
+  return openTasks()
+    .filter((t) => t.id !== currentId && !taken.has(t.id))
+    .sort((a, b) => (a.fieldId === fieldId ? 0 : 1) - (b.fieldId === fieldId ? 0 : 1) || a.title.localeCompare(b.title))
+    .slice(0, 40)
+    .map((t) => ({ id: t.id, title: t.title, field: fieldOf(t.fieldId)?.name || '' }));
+}
+
+const horizonLabel = (key) => HORIZONS.find((h) => h.key === key)?.label || key;
+
+/* ---------- preview pieces ---------- */
+
+function partRow(part, label, body) {
+  const id = `ai-part-${part}`;
+  return `
+    <div class="ai-part">
+      <input type="checkbox" id="${esc(id)}" data-part="${esc(part)}" checked>
+      <div class="ai-part-body">
+        <label class="small" for="${esc(id)}">${esc(label)}</label>
+        ${body}
+      </div>
+    </div>`;
+}
+
+/** Replace or add, only when there is already text to decide about. */
+function modeHtml(part, current) {
+  if (!String(current ?? '').trim()) return '';
+  return `
+    <div class="ai-mode">
+      <label class="small"><input type="radio" name="mode-${part}" value="replace" checked> Replace it</label>
+      <label class="small"><input type="radio" name="mode-${part}" value="add"> Add below it</label>
+    </div>`;
+}
+
+function previewHtml(kind, draft, state) {
+  if (kind === 'dependencies') {
+    const rows = draft.dependsOn.map((id) => {
+      const candidate = state.candidates.find((c) => c.id === id);
+      return partRow(`dep-${id}`, candidate?.title || 'Task',
+        `<p class="small muted" style="margin:0">${esc(candidate?.field || '')}</p>`);
+    }).join('');
+    return `
+      <p class="small muted" style="margin:0 0 8px">Tick the blockers to add and press Apply chosen.</p>
+      <div class="ai-parts">${rows || '<p class="small muted" style="margin:0">The model found no blocking task.</p>'}</div>
+      ${draft.reason ? `<p class="small muted" style="margin:8px 0 0">${esc(draft.reason)}</p>` : ''}`;
+  }
+
+  if (kind === 'note') {
+    return `
+      <div class="ai-parts">
+        ${partRow('note', 'Note', `
+          <p class="small" style="margin:0">${esc(short(draft.note, 400))}</p>
+          ${modeHtml('note', state.noteText)}`)}
+      </div>`;
+  }
+
+  const rows = [];
+  if (draft.title && draft.title !== state.title) {
+    rows.push(partRow('title', 'Title', `<p class="small" style="margin:0">${esc(draft.title)}</p>`));
+  }
+  if (draft.description && draft.description !== state.description) {
+    rows.push(partRow('description', 'Description', `
+      <p class="small" style="margin:0">${esc(short(draft.description))}</p>
+      ${modeHtml('description', state.description)}`));
+  }
+  const scores = ATTRS.map((a) => (draft[a.key] ? `${a.label} ${draft[a.key]}` : '')).filter(Boolean);
+  if (scores.length) {
+    rows.push(partRow('scores', 'Scores', `<p class="small" style="margin:0">${esc(scores.join(' · '))}</p>`));
+  }
+  if (draft.goalHorizon) {
+    rows.push(partRow('horizon', 'Horizon', `<p class="small" style="margin:0">${esc(horizonLabel(draft.goalHorizon))}</p>`));
+  }
+  if (draft.steps?.length) {
+    rows.push(partRow('effort', 'Steps', `<p class="small" style="margin:0">${esc(draft.steps.join(' · '))}</p>`));
+  } else if (draft.duration) {
+    rows.push(partRow('effort', 'Duration', `<p class="small" style="margin:0">${esc(formatDuration(draft.duration))}</p>`));
+  }
+  if (draft.dueAt) {
+    rows.push(partRow('due', 'Due date', `<p class="small" style="margin:0">${esc(formatDateTime(draft.dueAt))}</p>`));
+  }
+  if (draft.reminderMode) {
+    rows.push(partRow('reminder', 'Reminder',
+      `<p class="small" style="margin:0">${esc(REMINDER_LABELS[draft.reminderMode] || draft.reminderMode)}</p>`));
+  }
+  return `
+    <p class="small muted" style="margin:0 0 8px">Tick what to keep. Nothing changes until you press Apply chosen.</p>
+    <div class="ai-parts">${rows.join('') || '<p class="small muted" style="margin:0">The model returned nothing to apply.</p>'}</div>`;
+}
+
+/* ---------- draft dialog ---------- */
+
+/**
+ * Asks the provider for a draft and shows it for approval. Only the parts the
+ * person ticks reach the form, and the form still needs Save task, so nothing
+ * here writes to the server.
+ */
+export function openAiDraft({ providerName, savedTask }) {
+  const d = form.draft;
+  if (!d) return;
+
+  const candidates = dependencyCandidates(d.id, d.fieldId);
+  const noteBox = () => document.getElementById('note-input');
+  const state = {
+    title: d.title.trim(),
+    description: d.description || '',
+    noteText: noteBox()?.value || '',
+    candidates,
+  };
+
+  const kinds = [
+    ['task', 'Task details'],
+    ['goal', 'Goal'],
+    ['reminder', 'Reminder'],
+    ...(savedTask ? [['note', 'Note on this task']] : []),
+    ...(candidates.length ? [['dependencies', 'Blocking tasks']] : []),
+  ];
+
+  openDialog({
+    title: 'Draft with AI',
+    sub: 'Your key, your provider. Only your request and the task on screen are sent.',
+    wide: true,
+    body: `
+      <div class="stack" style="gap:10px">
+        <div id="ai-form" class="stack" style="gap:10px">
+          <div class="field-row">
+            <label for="ai-kind">What to draft</label>
+            <select id="ai-kind">${kinds.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}</select>
+          </div>
+          <div class="field-row">
+            <label for="ai-prompt">Your request (optional)</label>
+            <textarea id="ai-prompt" placeholder="${esc(PLACEHOLDER)}"></textarea>
+          </div>
+          <p class="small muted" style="margin:0">A title is enough: with no request, the model works from the title and description on the form. It uses your primary key (${esc(providerName)}); change that in Settings → AI keys.</p>
+        </div>
+        <div id="ai-preview" hidden></div>
+        <p class="small warn" id="ai-error" hidden style="margin:0"></p>
+      </div>`,
+    footer: `
+      <span class="grow"></span>
+      <button class="btn" data-ai-back hidden>Back</button>
+      <button class="btn" data-dialog-close>Cancel</button>
+      <button class="btn btn-primary" data-ai-run>Draft</button>
+      <button class="btn btn-primary" data-ai-apply hidden>Apply chosen</button>`,
+    onMount(el, close) {
+      const formBox = el.querySelector('#ai-form');
+      const preview = el.querySelector('#ai-preview');
+      const error = el.querySelector('#ai-error');
+      const promptBox = el.querySelector('#ai-prompt');
+      const runBtn = el.querySelector('[data-ai-run]');
+      const backBtn = el.querySelector('[data-ai-back]');
+      const applyBtn = el.querySelector('[data-ai-apply]');
+      let out = null;
+      promptBox.focus();
+
+      const showError = (message) => {
+        error.textContent = message;
+        error.hidden = !message;
+      };
+      const showForm = () => {
+        out = null;
+        preview.innerHTML = '';
+        preview.hidden = true;
+        formBox.hidden = false;
+        runBtn.hidden = false;
+        backBtn.hidden = true;
+        applyBtn.hidden = true;
+        showError('');
+      };
+
+      runBtn.addEventListener('click', async () => {
+        const kind = el.querySelector('#ai-kind').value;
+        const prompt = promptBox.value.trim();
+        showError('');
+        if (!prompt && !state.title) {
+          showError('Type a request, or give the task a title first');
+          promptBox.focus();
+          return;
+        }
+        runBtn.disabled = true;
+        runBtn.textContent = 'Drafting…';
+        try {
+          const body = {
+            kind,
+            prompt,
+            context: { title: state.title, description: state.description, field: fieldOf(d.fieldId)?.name || '' },
+          };
+          if (kind === 'dependencies') body.candidates = candidates;
+          const result = await aiApi.draft(body);
+          out = { kind, payload: result.draft };
+          preview.innerHTML = previewHtml(kind, result.draft, state);
+          preview.hidden = false;
+          formBox.hidden = true;
+          runBtn.hidden = true;
+          backBtn.hidden = false;
+          applyBtn.hidden = false;
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          runBtn.disabled = false;
+          runBtn.textContent = 'Draft';
+          if (out) runBtn.hidden = true;
+        }
+      });
+
+      backBtn.addEventListener('click', showForm);
+
+      applyBtn.addEventListener('click', () => {
+        if (!out) return;
+        const { kind, payload } = out;
+        const checked = (part) => !!preview.querySelector(`[data-part="${part}"]`)?.checked;
+        const mode = (part) => preview.querySelector(`input[name="mode-${part}"]:checked`)?.value || 'replace';
+        const patch = {};
+
+        if (kind === 'dependencies') {
+          const add = [...preview.querySelectorAll('[data-part^="dep-"]:checked')]
+            .map((box) => box.dataset.part.slice(4));
+          if (!add.length) { showError('Choose at least one task, or cancel.'); return; }
+          patch.dependsOn = [...new Set([...(form.draft?.dependsOn || []), ...add])];
+        } else if (kind === 'note') {
+          if (!checked('note')) { showError('Tick the note to apply it, or cancel.'); return; }
+          patch.note = merge(state.noteText, payload.note, mode('note'));
+        } else {
+          if (checked('title') && payload.title) patch.title = payload.title;
+          if (checked('description') && payload.description) {
+            patch.description = merge(state.description, payload.description, mode('description'));
+          }
+          if (checked('scores')) {
+            for (const attr of ATTRS) if (payload[attr.key]) patch[attr.key] = payload[attr.key];
+          }
+          if (checked('horizon') && payload.goalHorizon) patch.goalHorizon = payload.goalHorizon;
+          if (checked('effort')) {
+            if (payload.steps?.length) patch.steps = payload.steps;
+            else if (payload.duration) patch.duration = payload.duration;
+          }
+          if (checked('due') && payload.dueAt) patch.dueAt = payload.dueAt;
+          if (checked('reminder') && payload.reminderMode) patch.reminderMode = payload.reminderMode;
+          if (!Object.keys(patch).length) { showError('Tick at least one part to apply, or cancel.'); return; }
+        }
+
+        close('applied');
+        applyAiDraft(patch);
+        toast(kind === 'dependencies' ? 'Dependency added — remove it on the task if it is wrong'
+          : kind === 'note' ? 'Note is in the note box — edit it, then press Add note'
+            : 'Draft applied — check the fields, then press Save task');
+      });
+
+      // Dependencies need a task to compare with, and the list may hold a saved task only.
+      el.querySelector('#ai-kind').addEventListener('change', (ev) => {
+        if (ev.target.value === 'dependencies') promptBox.placeholder = 'Optional: explain what must happen first';
+        else promptBox.placeholder = PLACEHOLDER;
+      });
+    },
+  });
+}
+
+/* ---------- advice dialog ---------- */
+
+/** One proposed change, with the value it replaces, so the person can judge it. */
+function editRow(edit) {
+  const task = taskOf(edit.id);
+  if (!task) return '';
+  const bits = [];
+  for (const attr of ATTRS) {
+    if (!edit[attr.key]) continue;
+    const now = task[attr.key] === null || task[attr.key] === undefined ? 'unset' : task[attr.key];
+    bits.push(`${attr.label} ${now} → ${edit[attr.key]}`);
+  }
+  if (edit.dueAt) {
+    const now = task.dueAt ? formatDateTime(task.dueAt) : 'no date';
+    bits.push(`Due ${now} → ${formatDateTime(edit.dueAt)}`);
+  }
+  if (!bits.length) return '';
+  return `
+    <div class="ai-part">
+      <input type="checkbox" id="${esc(`ai-edit-${edit.id}`)}" data-edit="${esc(edit.id)}" checked>
+      <div class="ai-part-body">
+        <label class="small" for="${esc(`ai-edit-${edit.id}`)}">${esc(task.title)}</label>
+        <p class="small" style="margin:0">${esc(bits.join(' · '))}</p>
+        ${edit.why ? `<p class="small muted" style="margin:0">${esc(edit.why)}</p>` : ''}
+      </div>
+    </div>`;
+}
+
+function adviceHtml(draft) {
+  const picks = draft.picks.map((pick) => {
+    const task = taskOf(pick.id);
+    const field = task ? fieldOf(task.fieldId)?.name : '';
+    return `
+      <li>
+        <button type="button" class="ai-pick" data-ai-open="${esc(pick.id)}">
+          <span class="ai-pick-title">${icon('corner', 13)} ${esc(task?.title || 'Task')}</span>
+          <span class="small muted">${esc(field || '')}${pick.why ? ` · ${esc(pick.why)}` : ''}</span>
+        </button>
+      </li>`;
+  }).join('');
+  const edits = (draft.edits || []).map(editRow).filter(Boolean).join('');
+  return `
+    ${draft.answer ? `<p class="ai-answer">${esc(draft.answer)}</p>` : ''}
+    ${picks ? `<ol class="ai-picks">${picks}</ol>` : '<p class="small muted" style="margin:0">The model named no single task.</p>'}
+    ${edits ? `
+      <p class="small muted" style="margin:14px 0 6px">Suggested edits: tick the ones you agree with, then press Apply chosen. The answer is asked again after the change.</p>
+      <div class="ai-parts">${edits}</div>` : ''}
+    <p class="small muted" style="margin:8px 0 0">Open a task to act on it. Change a score or a due date, then ask again so the answer is recalculated.</p>`;
+}
+
+/**
+ * A free-form question about one field or every task. The client sends the open
+ * tasks it shows with their scores, so the answer cannot name a task that is not
+ * on screen, and nothing is written.
+ */
+export function openAiAdvice({ scope, providerName, openTask, focus = '' }) {
+  let base = openTasks();
+  if (scope.kind === 'field') base = base.filter((t) => t.fieldId === scope.fieldId);
+  else if (scope.kind === 'task') {
+    const t = openTasks().find((x) => x.id === scope.taskId);
+    base = t ? [t] : [];
+  }
+  const tasks = base;
+  if (!tasks.length) {
+    toast('There are no open tasks here yet');
+    return;
+  }
+  const label = scope.kind === 'all' ? 'All tasks'
+    : scope.kind === 'task' ? (taskOf(scope.taskId)?.title || 'This task')
+      : (fieldOf(scope.fieldId)?.name || 'This field');
+  // Built at each ask, so an approved edit is part of the next request.
+  const scopeTasks = () => {
+    let base = openTasks();
+    if (scope.kind === 'field') base = base.filter((t) => t.fieldId === scope.fieldId);
+    else if (scope.kind === 'task') base = base.filter((t) => t.id === scope.taskId);
+    return base;
+  };
+  const payload = () => scopeTasks()
+    .slice(0, 80)
+    .map((t) => {
+    const progress = stepProgress(t.id);
+    return {
+      id: t.id,
+      title: t.title,
+      field: fieldOf(t.fieldId)?.name || '',
+      urgency: t.urgency,
+      value: t.value,
+      interest: t.interest,
+      influence: t.influence,
+      duration: t.duration,
+      dueAt: t.dueAt || '',
+      horizon: t.goalHorizon,
+      blocked: blockedInfo(t).blocked,
+      dependsOn: dependsOnOf(t.id),
+      waitingOn: dependentsOf(t.id).filter((id) => { const w = taskOf(id); return w && isOpen(w); }),
+      steps: progress ? `${progress.done}/${progress.total}` : '',
+    };
+    });
+
+  const title = focus ? 'Ask AI' : 'Ask AI what to work on';
+  openDialog({
+    title,
+    sub: `${label}${focus ? ` · ${focus}` : ''} · ${tasks.length} open task${tasks.length === 1 ? '' : 's'}. Only their scores, dates, dependency links and waiting counts are sent, with your request.`,
+    wide: true,
+    body: `
+      <div class="stack" style="gap:10px">
+        <div class="field-row">
+          <label for="ai-ask-text">Your ask (optional)</label>
+          <textarea id="ai-ask-text" placeholder="For example: I have an hour before the call. What moves the launch most?"></textarea>
+        </div>
+        <p class="small muted" style="margin:0">Uses your primary key (${esc(providerName)}). Change tasks or scores, then ask again to recalculate.</p>
+        <div id="ai-ask-result" hidden></div>
+        <p class="small warn" id="ai-error" hidden style="margin:0"></p>
+      </div>`,
+    footer: `
+      <span class="grow"></span>
+      <button class="btn" data-dialog-close>Close</button>
+      <button class="btn" data-ai-apply-edits hidden>Apply chosen</button>
+      <button class="btn btn-primary" data-ai-apply-all hidden>Apply all</button>
+      <button class="btn btn-primary" data-ai-ask>Ask</button>`,
+    onMount(el, close) {
+      const askBtn = el.querySelector('[data-ai-ask]');
+      const applyBtn = el.querySelector('[data-ai-apply-edits]');
+      const applyAllBtn = el.querySelector('[data-ai-apply-all]');
+      const result = el.querySelector('#ai-ask-result');
+      const error = el.querySelector('#ai-error');
+      const askBox = el.querySelector('#ai-ask-text');
+      let out = null;
+      askBox.focus();
+      const showError = (message) => {
+        error.textContent = message;
+        error.hidden = !message;
+      };
+
+      const ask = async () => {
+        showError('');
+        askBtn.disabled = true;
+        applyBtn.hidden = true;
+        askBtn.textContent = 'Thinking…';
+        try {
+          out = await aiApi.draft({
+            kind: 'next',
+            prompt: askBox.value.trim(),
+            context: { field: scope.kind === 'all' ? '' : label, focus },
+            tasks: payload(),
+          });
+          result.innerHTML = adviceHtml(out.draft);
+          result.hidden = false;
+          askBtn.textContent = 'Ask again';
+          applyBtn.hidden = !result.querySelector('[data-edit]');
+          if (applyAllBtn) applyAllBtn.hidden = !result.querySelector('[data-edit]');
+        } catch (err) {
+          showError(err.message);
+          askBtn.textContent = 'Ask';
+        } finally {
+          askBtn.disabled = false;
+        }
+      };
+
+      askBtn.addEventListener('click', ask);
+
+      // Only the ticked edits are saved, then the question is asked again on the new numbers.
+      applyBtn.addEventListener('click', async () => {
+        const boxes = [...result.querySelectorAll('[data-edit]:checked')];
+        if (!boxes.length) {
+          showError('Tick at least one edit to apply, or close.');
+          return;
+        }
+        showError('');
+        applyBtn.disabled = true;
+        applyBtn.textContent = 'Saving…';
+        try {
+          let saved = 0;
+          for (const box of boxes) {
+            const edit = out?.draft.edits?.find((e) => e.id === box.dataset.edit);
+            if (!edit) continue;
+            const patch = {};
+            for (const key of [...ATTRS.map((a) => a.key), 'dueAt']) if (edit[key]) patch[key] = edit[key];
+            if (!Object.keys(patch).length) continue;
+            await api.updateTask(edit.id, patch);
+            saved += 1;
+          }
+          toast(`${saved} edit${saved === 1 ? '' : 's'} saved — asking again`);
+          await ask();
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          applyBtn.disabled = false;
+          applyBtn.textContent = 'Apply chosen';
+        }
+      });
+
+      if (applyAllBtn) applyAllBtn.addEventListener('click', async () => {
+        const edits = out?.draft.edits || [];
+        if (!edits.length) return;
+        showError('');
+        applyAllBtn.disabled = true;
+        applyAllBtn.textContent = 'Saving…';
+        try {
+          let saved = 0;
+          for (const edit of edits) {
+            const patch = {};
+            for (const key of [...ATTRS.map((a) => a.key), 'dueAt']) if (edit[key]) patch[key] = edit[key];
+            if (!Object.keys(patch).length) continue;
+            await api.updateTask(edit.id, patch);
+            saved += 1;
+          }
+          toast(`${saved} edit${saved === 1 ? '' : 's'} saved — asking again`);
+          await ask();
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          applyAllBtn.disabled = false;
+          applyAllBtn.textContent = 'Apply all';
+        }
+      });
+
+      el.addEventListener('click', (ev) => {
+        const pick = ev.target.closest('[data-ai-open]');
+        if (!pick) return;
+        const taskId = pick.dataset.aiOpen;
+        close('open');
+        openTask(taskId);
+      });
+    },
+  });
+}

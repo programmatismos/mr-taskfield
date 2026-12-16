@@ -1,0 +1,773 @@
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  getState, createField, updateField, deleteField, createTask, updateTask,
+  deleteTask, restoreTask, restoreField,   completeTask, reopenTask, moveTask, restoreTaskState, setStepDone, addNote, getTaskWithDeps,
+  deleteNote, promoteNote, snoozeReminder, markReminded, resumeSeries, bulkTaskAction,
+  closeDb, withUser, LOCAL_USER, HttpError, tx,
+} from './db.js';
+import {
+  sendMagicLink, verifyMagicLink, sessionActor, endSession, agentActor,
+  createAgentToken, listAgentTokens, revokeAgentToken,
+  listDevices, revokeDevice, revokeOtherDevices, resetDevices, enforceSeats, clearRevokedDevices,
+} from './auth.js';
+import { pullChanges, pushChanges, requireDevice, acknowledgeDeviceCursor, storedCursor } from './sync.js';
+import {
+  accountSnapshot, setDisplayName, activateLicense, deactivateLicense,
+  readPreferences, setPriorityUrgency,
+} from './account.js';
+import { keysSnapshot, addKey, removeKey, setPrimaryKey, setKeyModel, checkKey } from './keys.js';
+import { draftFor } from './ai.js';
+import { exportBackup, importBackup, backupFile } from './backup.js';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC = path.join(ROOT, 'public');
+const APP_VERSION = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '0.0.0';
+// Short label for this server run; it changes on each restart.
+const BUILD_LABEL = `${APP_VERSION}-${Math.floor(Date.now() / 1000).toString(36)}`;
+const PORT = Number(process.env.PORT || 4178);
+const HOST = '127.0.0.1';
+
+/*
+ * X-Forwarded-For is attacker-controlled input unless a proxy we run sets it, so
+ * it is ignored by default. TRUST_PROXY=N means "N proxy hops in front of us"; the
+ * caller is then read N entries from the right, which is the address our own proxy
+ * actually observed. With one trusted hop, "spoofed, real-client" keys on the real
+ * client and a spoofed prefix changes nothing.
+ */
+const TRUST_PROXY = Math.max(0, Math.floor(Number(process.env.TRUST_PROXY || 0)));
+
+function callerIp(req) {
+  const socket = req.socket.remoteAddress || 'unknown';
+  if (!TRUST_PROXY) return socket;
+  const header = req.headers['x-forwarded-for'];
+  if (!header) return socket;
+  const hops = String(header).split(',').map((part) => part.trim()).filter(Boolean);
+  return hops[hops.length - TRUST_PROXY] || socket;
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+};
+
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 1_000_000) throw new HttpError(413, 'Body too large');
+    chunks.push(chunk);
+  }
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'Body must be JSON');
+  }
+}
+
+const send = (res, status, payload) => {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+};
+
+// Every state payload carries the build, so the app never hardcodes its version,
+// and the path of the data file, so Settings can name it.
+function ok(res) { return send(res, 200, withBuild(getState())); }
+function withBuild(state) {
+  return { ...state, appVersion: APP_VERSION, buildLabel: BUILD_LABEL, dataFile: backupFile() };
+}
+
+// Client errors go to one append-only log. Reporting must never fail a request.
+const CLIENT_ERROR_LOG = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'client-errors.log');
+let clientErrorMinute = { at: 0, count: 0 };
+
+/* ---------- session cookies ---------- */
+
+const COOKIE_SESSION = 'sid';
+const COOKIE_DEVICE = 'did';
+const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+const DEVICE_MS = 365 * 24 * 60 * 60 * 1000;
+
+function readCookie(req, name) {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    try { return decodeURIComponent(part.slice(eq + 1).trim()); } catch { return null; }
+  }
+  return null;
+}
+
+function appendCookie(res, name, value, maxAgeMs) {
+  const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
+  if (maxAgeMs !== undefined) parts.push(`Max-Age=${Math.floor(maxAgeMs / 1000)}`);
+  const prior = res.getHeader('set-cookie');
+  res.setHeader('set-cookie', prior ? [...[].concat(prior), parts.join('; ')] : parts.join('; '));
+}
+
+/**
+ * Who this request acts as. A session cookie names the user and the device; with
+ * no session the app keeps its single-user local mode, which is what the desktop
+ * build runs until an account exists.
+ */
+function bearerToken(req) {
+  const header = req.headers.authorization;
+  if (!header || !/^Bearer\s+/i.test(header)) return null;
+  return header.replace(/^Bearer\s+/i, '').trim() || null;
+}
+
+function currentActor(req) {
+  const session = sessionActor(readCookie(req, COOKIE_SESSION));
+  if (session) return { ...session, local: false };
+  const agent = agentActor(bearerToken(req));
+  if (agent) return { ...agent, local: false };
+  return { userId: LOCAL_USER, deviceId: null, sessionId: null, email: null, deviceName: null, local: true };
+}
+
+/* ---------- agent read helpers ----------
+ * db.getState() is the one read every rule already agrees on; the shapes below
+ * only re-group it (steps/notes/deps per task, waitingOn, bottleneck and
+ * cross-field link summaries) and never touch the task rules themselves.
+ */
+function shapeAgentTask(task) {
+  if (!task) return null;
+  const shaped = agentTasksFromState(getState()).find((t) => t.id === task.id);
+  return shaped || task;
+}
+
+function agentTasksFromState(state) {
+  const fieldName = new Map(state.fields.map((f) => [f.id, f.name]));
+  const noteByTask = new Map();
+  for (const n of state.notes) {
+    if (!noteByTask.has(n.taskId)) noteByTask.set(n.taskId, []);
+    noteByTask.get(n.taskId).push(n);
+  }
+  const stepByTask = new Map();
+  for (const s of state.steps) {
+    if (!stepByTask.has(s.taskId)) stepByTask.set(s.taskId, []);
+    stepByTask.get(s.taskId).push(s);
+  }
+  const waitingOn = new Map();
+  const dependsOn = new Map();
+  for (const d of state.deps) {
+    if (!dependsOn.has(d.taskId)) dependsOn.set(d.taskId, []);
+    dependsOn.get(d.taskId).push(d.dependsOnTaskId);
+    if (!waitingOn.has(d.dependsOnTaskId)) waitingOn.set(d.dependsOnTaskId, []);
+    waitingOn.get(d.dependsOnTaskId).push(d.taskId);
+  }
+  const openIds = new Set(state.tasks.filter((t) => !t.completedAt).map((t) => t.id));
+  return state.tasks.map((t) => {
+    const waits = dependsOn.get(t.id) || [];
+    const waiters = (waitingOn.get(t.id) || []).filter((id) => openIds.has(id));
+    return {
+      ...t,
+      field: fieldName.get(t.fieldId) || '',
+      steps: stepByTask.get(t.id) || [],
+      notes: noteByTask.get(t.taskId) || noteByTask.get(t.id) || [],
+      dependsOn: waits,
+      waitingOn: waiters,
+      waitingCount: waiters.length,
+      blocked: waits.some((id) => openIds.has(id)),
+    };
+  });
+}
+
+function agentOverview() {
+  const state = getState();
+  const tasks = agentTasksFromState(state);
+  const titleOf = new Map(tasks.map((t) => [t.id, t.title]));
+  const fieldOf = new Map(state.fields.map((f) => [f.id, f.name]));
+  const fieldByTask = new Map(tasks.map((t) => [t.id, t.fieldId]));
+  const open = tasks.filter((t) => !t.completedAt);
+  const bottlenecks = open
+    .filter((t) => t.waitingCount > 0)
+    .map((t) => ({ id: t.id, title: t.title, field: t.field, waitingCount: t.waitingCount, waitingOn: t.waitingOn }))
+    .sort((a, b) => b.waitingCount - a.waitingCount)
+    .slice(0, 10);
+  const links = [];
+  const seenLink = new Set();
+  for (const d of state.deps) {
+    const fromField = fieldByTask.get(d.taskId);
+    const toField = fieldByTask.get(d.dependsOnTaskId);
+    if (!fromField || !toField || fromField === toField) continue;
+    const key = `${fromField}|${toField}`;
+    if (seenLink.has(key)) continue;
+    seenLink.add(key);
+    links.push({
+      fromField: fieldOf.get(fromField) || fromField,
+      toField: fieldOf.get(toField) || toField,
+      example: `${titleOf.get(d.taskId) || d.taskId} waits for ${titleOf.get(d.dependsOnTaskId) || d.dependsOnTaskId}`,
+    });
+  }
+  const goals = open.filter((t) => t.goalHorizon === 'ongoing' || t.goalHorizon === 'long_term')
+    .map((t) => ({ id: t.id, title: t.title, field: t.field, horizon: t.goalHorizon }));
+  return {
+    fields: state.fields,
+    counts: { open: open.length, done: tasks.length - open.length, goals: goals.length },
+    bottlenecks,
+    fieldLinks: links,
+    goals,
+  };
+}
+
+function listAgentTasks() {
+  return agentTasksFromState(getState());
+}
+
+/** An agent route must never fall back to local mode: no token, no access. */
+function requireAgent(actor) {
+  if (!actor.agent) throw new HttpError(401, 'This endpoint needs a personal token: Authorization: Bearer <token>');
+}
+
+const routes = [
+  ['POST', /^\/api\/auth\/magic-link$/, async (req, res) => {
+    const body = await readBody(req);
+    const origin = `http://${req.headers.host || HOST}`;
+    let result;
+    try {
+      result = sendMagicLink(body.email, origin, { ip: callerIp(req) });
+    } catch (err) {
+      if (err.retryAfter) res.setHeader('retry-after', String(err.retryAfter));
+      throw err instanceof HttpError ? err : new HttpError(400, err.message);
+    }
+    // The link is only echoed back in development, so a local run needs no mail.
+    return send(res, 200, { ok: true, ...(process.env.AUTH_DEV === '1' ? { devLink: result.link } : {}) });
+  }],
+  ['GET', /^\/api\/auth\/verify$/, async (req, res) => {
+    const url = new URL(req.url, `http://${req.headers.host || HOST}`);
+    let result;
+    try {
+      result = verifyMagicLink(url.searchParams.get('token'), {
+        deviceId: readCookie(req, COOKIE_DEVICE),
+        userAgent: req.headers['user-agent'] || '',
+      });
+    } catch (err) {
+      // A browser lands here from an email, so a refusal is a redirect the app can
+      // explain in Settings, not a JSON body.
+      if (err.code === 'seat_limit') {
+        res.writeHead(302, { location: `/?refused=seat_limit&seats=${encodeURIComponent(err.seats ?? '')}` });
+        res.end();
+        return;
+      }
+      throw err;
+    }
+    if (!result) {
+      res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<p>That sign-in link has expired or has already been used. Request a new one from Settings.</p>');
+      return;
+    }
+    appendCookie(res, COOKIE_SESSION, result.token, SESSION_MS);
+    appendCookie(res, COOKIE_DEVICE, result.device.id, DEVICE_MS);
+    res.writeHead(302, { location: '/' });
+    res.end();
+  }],
+  // Signing out also gives this device's seat back (see endSession), so the cookie
+  // is the only thing left to clear.
+  ['POST', /^\/api\/auth\/sign-out$/, async (req, res) => {
+    endSession(readCookie(req, COOKIE_SESSION));
+    appendCookie(res, COOKIE_SESSION, '', 0);
+    return send(res, 200, { ok: true });
+  }],
+  // The sign-in form's escape hatch when every seat is taken and there is no
+  // signed-in device to revoke from. Answers identically for any address.
+  ['POST', /^\/api\/auth\/devices\/reset$/, async (req, res) => {
+    const body = await readBody(req);
+    try {
+      resetDevices(body.email, { ip: callerIp(req) });
+    } catch (err) {
+      if (err.retryAfter) res.setHeader('retry-after', String(err.retryAfter));
+      throw err instanceof HttpError ? err : new HttpError(400, err.message);
+    }
+    return send(res, 200, { ok: true });
+  }],
+  // Personal tokens for outside agents (see the /api/agent/v1 routes below).
+  // Shown once at creation; only the hash is stored.
+  ['POST', /^\/api\/auth\/tokens$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    const body = await readBody(req);
+    const token = createAgentToken(actor.userId, body.name);
+    return send(res, 201, { token, tokens: listAgentTokens(actor.userId) });
+  }],
+  ['GET', /^\/api\/auth\/tokens$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    return send(res, 200, { tokens: listAgentTokens(actor.userId) });
+  }],
+  ['DELETE', /^\/api\/auth\/tokens\/([^/]+)$/, async (req, res, [id], actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    if (!revokeAgentToken(actor.userId, id)) throw new HttpError(404, 'No such token');
+    return send(res, 200, { tokens: listAgentTokens(actor.userId) });
+  }],
+
+  ['GET', /^\/api\/auth\/me$/, async (req, res, _params, actor) => send(res, 200, {
+    signedIn: !actor.local,
+    local: actor.local,
+    user: actor.email ? { id: actor.userId, email: actor.email } : null,
+    device: actor.deviceId ? { id: actor.deviceId, name: actor.deviceName } : null,
+  })],
+  [
+    'POST',
+    /^\/api\/sync\/push$/,
+    async (req, res, _params, actor) => {
+      enforceSeats(actor.userId, { activeDeviceId: actor.deviceId });
+      const deviceId = requireDevice(actor);
+      const body = await readBody(req);
+      const cursor = body.cursor === undefined ? null : Number(body.cursor);
+      if (cursor !== null && (!Number.isFinite(cursor) || cursor < 0)) {
+        throw new HttpError(400, 'cursor must be a number');
+      }
+      // Rows are the device's own writes; the cursor acknowledgement rides along.
+      const result = pushChanges({
+        userId: actor.userId,
+        deviceId,
+        cursor,
+        rows: body.rows ?? [],
+      });
+      return send(res, 200, { ok: true, ...result });
+    },
+  ],
+  ['GET', /^\/api\/sync\/pull$/, async (req, res, _params, actor) => {
+    // A plan that shrank under this device must take effect before it syncs again.
+    enforceSeats(actor.userId, { activeDeviceId: actor.deviceId });
+    const deviceId = requireDevice(actor);
+    const url = new URL(req.url, `http://${req.headers.host || HOST}`);
+    const raw = url.searchParams.get('cursor');
+    const cursor = raw === null || raw === '' ? null : Number(raw);
+    if (cursor !== null && !Number.isFinite(cursor)) throw new HttpError(400, 'cursor must be a number');
+    const limit = Number(url.searchParams.get('limit') ?? 200);
+    return send(res, 200, pullChanges({
+      userId: actor.userId,
+      deviceId,
+      cursor,
+      limit: Number.isFinite(limit) ? limit : 200,
+    }));
+  }],
+  ['GET', /^\/api\/auth\/devices$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    return send(res, 200, { devices: listDevices(actor.userId) });
+  }],
+  ['DELETE', /^\/api\/auth\/devices$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    if (!actor.deviceId) throw new HttpError(400, 'This session has no device to keep');
+    return send(res, 200, { ok: true, revoked: revokeOtherDevices(actor.userId, actor.deviceId) });
+  }],
+  // Before the per-device route, so `revoked` is not read as a device id.
+  ['DELETE', /^\/api\/auth\/devices\/revoked$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    return send(res, 200, { ok: true, removed: clearRevokedDevices(actor.userId) });
+  }],
+  ['DELETE', /^\/api\/auth\/devices\/([^/]+)$/, async (req, res, [deviceId], actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    if (!revokeDevice(actor.userId, deviceId)) throw new HttpError(404, 'No such device');
+    return send(res, 200, { ok: true });
+  }],
+
+  ['GET', /^\/api\/account$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    // An expiry has no event of its own, so the plan and the devices that may sync are
+    // reconciled whenever the account is read: Settings never shows Free while three
+    // devices are still syncing.
+    enforceSeats(actor.userId, { activeDeviceId: actor.deviceId });
+    return send(res, 200, accountSnapshot(actor.userId));
+  }],
+  ['PATCH', /^\/api\/account$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    const body = await readBody(req);
+    setDisplayName(actor.userId, body.displayName);
+    return send(res, 200, accountSnapshot(actor.userId));
+  }],
+  // A licence that ends — deactivated, replaced by a smaller key — takes effect on the
+  // devices in the same commit, and the answer names the ones it signed out.
+  ['POST', /^\/api\/account\/license$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    const body = await readBody(req);
+    const revokedDevices = tx(() => {
+      activateLicense(actor.userId, body.key);
+      return enforceSeats(actor.userId, { activeDeviceId: actor.deviceId });
+    });
+    return send(res, 200, { ...accountSnapshot(actor.userId), revokedDevices });
+  }],
+  ['DELETE', /^\/api\/account\/license$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    const revokedDevices = tx(() => {
+      deactivateLicense(actor.userId);
+      return enforceSeats(actor.userId, { activeDeviceId: actor.deviceId });
+    });
+    return send(res, 200, { ...accountSnapshot(actor.userId), revokedDevices });
+  }],
+
+  // Provider keys belong to whoever is acting, local mode included, so these routes
+  // take the actor's user id instead of demanding a session.
+  ['GET', /^\/api\/keys$/, async (req, res, _params, actor) => send(res, 200, keysSnapshot(actor.userId))],
+  ['POST', /^\/api\/keys$/, async (req, res, _params, actor) => {
+    const body = await readBody(req);
+    addKey(actor.userId, body);
+    return send(res, 200, keysSnapshot(actor.userId));
+  }],
+  ['POST', /^\/api\/keys\/([^/]+)\/primary$/, async (req, res, [id], actor) => {
+    setPrimaryKey(actor.userId, id);
+    return send(res, 200, keysSnapshot(actor.userId));
+  }],
+  // The model a saved key drafts with; an empty value restores the provider default.
+  ['POST', /^\/api\/keys\/([^/]+)\/model$/, async (req, res, [id], actor) => {
+    const body = await readBody(req);
+    setKeyModel(actor.userId, id, body.model);
+    return send(res, 200, keysSnapshot(actor.userId));
+  }],
+  // Calls the provider with the saved key; the answer stays in the row.
+  ['POST', /^\/api\/keys\/([^/]+)\/check$/, async (req, res, [id], actor) => {
+    await checkKey(actor.userId, id);
+    return send(res, 200, keysSnapshot(actor.userId));
+  }],
+  ['DELETE', /^\/api\/keys\/([^/]+)$/, async (req, res, [id], actor) => {
+    removeKey(actor.userId, id);
+    return send(res, 200, keysSnapshot(actor.userId));
+  }],
+
+  // A draft is text from the user's own provider; it fills a form and is never stored.
+  ['POST', /^\/api\/ai\/draft$/, async (req, res, _params, actor) => {
+    const body = await readBody(req);
+    return send(res, 200, await draftFor(actor.userId, body));
+  }],
+
+  // A signed-in account's priority weights ride along with the state, so every
+  // device scores the same way. Signed out, the browser keeps its own copy.
+  ['GET', /^\/api\/state$/, async (req, res, _params, actor) => send(res, 200,
+    withBuild({ ...getState(), ...(actor.local ? {} : readPreferences(actor.userId)) }))],
+  ['GET', /^\/api\/preferences$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in to read the account settings');
+    return send(res, 200, readPreferences(actor.userId));
+  }],
+  ['PATCH', /^\/api\/preferences$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in to save these with your account');
+    const body = await readBody(req);
+    setPriorityUrgency(actor.userId, body.priorityUrgency);
+    return send(res, 200, { ok: true, ...readPreferences(actor.userId) });
+  }],
+
+  ['POST', /^\/api\/client-errors$/, async (req, res) => {
+    const minute = Math.floor(Date.now() / 60000);
+    if (clientErrorMinute.at !== minute) clientErrorMinute = { at: minute, count: 0 };
+    if (clientErrorMinute.count++ > 60) return send(res, 200, { ok: false });
+    const body = await readBody(req);
+    const line = JSON.stringify({
+      at: new Date().toISOString(),
+      userId: currentActor(req).userId,
+      version: APP_VERSION,
+      build: BUILD_LABEL,
+      message: String(body.message || '').slice(0, 500),
+      stack: String(body.stack || '').slice(0, 2000),
+      url: String(body.url || '').slice(0, 500),
+      ua: String(body.ua || '').slice(0, 300),
+    });
+    try {
+      await fs.mkdir(path.dirname(CLIENT_ERROR_LOG), { recursive: true });
+      await fs.appendFile(CLIENT_ERROR_LOG, line + '\n');
+    } catch { /* logging must not fail the request */ }
+    return send(res, 200, { ok: true });
+  }],
+
+  // The caller's own reported errors, newest first.
+  ['GET', /^\/api\/client-errors$/, async (req, res) => {
+    const userId = currentActor(req).userId;
+    let errors = [];
+    try {
+      const text = await fs.readFile(CLIENT_ERROR_LOG, 'utf8');
+      errors = text.split('\n').filter(Boolean).flatMap((line) => {
+        try {
+          const entry = JSON.parse(line);
+          return entry.userId === userId ? [entry] : [];
+        } catch { return []; }
+      }).slice(-50).reverse();
+    } catch { /* no file yet means no errors */ }
+    return send(res, 200, { errors });
+  }],
+
+  // Clear only the caller's entries; other accounts keep theirs.
+  ['DELETE', /^\/api\/client-errors$/, async (req, res) => {
+    const userId = currentActor(req).userId;
+    let removed = 0;
+    try {
+      const text = await fs.readFile(CLIENT_ERROR_LOG, 'utf8');
+      const keep = [];
+      for (const line of text.split('\n')) {
+        if (!line) continue;
+        try {
+          if (JSON.parse(line).userId === userId) { removed++; continue; }
+        } catch { /* keep lines the log cannot parse */ }
+        keep.push(line);
+      }
+      const tmp = CLIENT_ERROR_LOG + '.tmp';
+      await fs.writeFile(tmp, keep.length ? keep.join('\n') + '\n' : '');
+      await fs.rename(tmp, CLIENT_ERROR_LOG);
+    } catch { /* no file means nothing to clear */ }
+    return send(res, 200, { ok: true, removed });
+  }],
+
+  // One JSON file out and back in; see backup.js for what it holds.
+  ['GET', /^\/api\/export$/, async (req, res) => {
+    const body = JSON.stringify(exportBackup(), null, 2);
+    const name = `mr-taskfield-${new Date().toISOString().slice(0, 10)}.json`;
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-disposition': `attachment; filename="${name}"`,
+      'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  }],
+  ['POST', /^\/api\/import$/, async (req, res, _params, actor) => {
+    const body = await readBody(req);
+    const result = importBackup(body.data ?? body, actor.userId);
+    return send(res, 200, { ...getState(), imported: result });
+  }],
+  ['POST', /^\/api\/fields$/, async (req, res) => {
+    const body = await readBody(req);
+    if (!String(body.name ?? '').trim()) throw new HttpError(400, 'A field needs a name');
+    createField({ name: String(body.name).trim(), description: body.description, color: body.color, priorityUrgency: body.priorityUrgency });
+    return ok(res);
+  }],
+  ['PATCH', /^\/api\/fields\/([^/]+)$/, async (req, res, [id]) => {
+    updateField(id, await readBody(req));
+    return ok(res);
+  }],
+  ['DELETE', /^\/api\/fields\/([^/]+)$/, async (req, res, [id]) => {
+    deleteField(id);
+    return ok(res);
+  }],
+  ['POST', /^\/api\/fields\/([^/]+)\/restore$/, async (req, res, [id]) => {
+    restoreField(id);
+    return ok(res);
+  }],
+
+  ['POST', /^\/api\/tasks$/, async (req, res) => {
+    createTask(await readBody(req));
+    return ok(res);
+  }],
+  ['POST', /^\/api\/tasks\/bulk$/, async (req, res) => {
+    const body = await readBody(req);
+    const result = bulkTaskAction(body);
+    return send(res, 200, { ...getState(), bulk: result });
+  }],
+  ['PATCH', /^\/api\/tasks\/([^/]+)$/, async (req, res, [id]) => {
+    updateTask(id, await readBody(req));
+    return ok(res);
+  }],
+  ['DELETE', /^\/api\/tasks\/([^/]+)$/, async (req, res, [id]) => {
+    deleteTask(id);
+    return ok(res);
+  }],
+  ['POST', /^\/api\/tasks\/([^/]+)\/restore$/, async (req, res, [id]) => {
+    const body = await readBody(req);
+    restoreTask(id, body?.dependsOn);
+    return ok(res);
+  }],
+  // Complete and move answer with the rows they added, so Undo can remove them.
+  ['POST', /^\/api\/tasks\/([^/]+)\/complete$/, async (req, res, [id]) => {
+    const body = await readBody(req);
+    const result = completeTask(id, { skip: !!body.skip });
+    return send(res, 200, { ...getState(), created: result.nextTaskId ? [result.nextTaskId] : [] });
+  }],
+  ['POST', /^\/api\/tasks\/([^/]+)\/reopen$/, async (req, res, [id]) => {
+    reopenTask(id);
+    return ok(res);
+  }],
+  // Undo of a completion: the old values go back with no new occurrence.
+  ['POST', /^\/api\/tasks\/([^/]+)\/state$/, async (req, res, [id]) => {
+    restoreTaskState(id, await readBody(req));
+    return ok(res);
+  }],
+  ['POST', /^\/api\/tasks\/([^/]+)\/move$/, async (req, res, [id]) => {
+    const body = await readBody(req);
+    const result = moveTask(id, { fieldId: body.fieldId, copy: !!body.copy, copyDependencies: !!body.copyDependencies });
+    return send(res, 200, { ...getState(), created: result.taskId && result.taskId !== id ? [result.taskId] : [] });
+  }],
+  ['POST', /^\/api\/tasks\/([^/]+)\/snooze$/, async (req, res, [id]) => {
+    snoozeReminder(id);
+    return ok(res);
+  }],
+  // The reminder was shown, so it never fires for this moment again.
+  ['POST', /^\/api\/tasks\/([^/]+)\/reminded$/, async (req, res, [id]) => {
+    markReminded(id);
+    return ok(res);
+  }],
+  // Resuming adds an occurrence; its id comes back so Undo can remove it.
+  ['POST', /^\/api\/tasks\/([^/]+)\/resume-series$/, async (req, res, [id]) => {
+    const result = resumeSeries(id);
+    return send(res, 200, { ...getState(), created: result.nextTaskId ? [result.nextTaskId] : [] });
+  }],
+  ['POST', /^\/api\/tasks\/([^/]+)\/notes$/, async (req, res, [id]) => {
+    const body = await readBody(req);
+    if (!String(body.body ?? '').trim()) throw new HttpError(400, 'A note needs text');
+    addNote(id, String(body.body).trim());
+    return ok(res);
+  }],
+  ['DELETE', /^\/api\/notes\/([^/]+)$/, async (req, res, [id]) => {
+    deleteNote(id);
+    return ok(res);
+  }],
+  ['POST', /^\/api\/notes\/([^/]+)\/promote$/, async (req, res, [id]) => {
+    const body = await readBody(req);
+    promoteNote(id, body.mode);
+    return ok(res);
+  }],
+  ['PATCH', /^\/api\/steps\/([^/]+)$/, async (req, res, [id]) => {
+    const body = await readBody(req);
+    setStepDone(id, !!body.done);
+    return ok(res);
+  }],
+
+  /* ---------- agent API ----------
+   * A clean read/write set for outside programs. Tasks are returned one by
+   * one with their steps, dependsOn (ids this task waits for), waitingOn (ids
+   * that wait on this task), notes and field. A goal is a task with
+   * goalHorizon "ongoing" or "long_term".
+   */
+  ['GET', /^\/api\/agent\/v1\/tasks$/, async (req, res, _p, actor) => {
+    requireAgent(actor);
+    return send(res, 200, { tasks: listAgentTasks() });
+  }],
+  ['POST', /^\/api\/agent\/v1\/tasks$/, async (req, res, _p, actor) => {
+    requireAgent(actor);
+    const id = createTask(await readBody(req));
+    const task = getTaskWithDeps(id);
+    return send(res, 201, { task: shapeAgentTask(task) });
+  }],
+  ['GET', /^\/api\/agent\/v1\/tasks\/([^/]+)$/, async (req, res, [id], actor) => {
+    requireAgent(actor);
+    const task = getTaskWithDeps(id);
+    if (!task) throw new HttpError(404, 'Task not found');
+    return send(res, 200, { task: shapeAgentTask(task) });
+  }],
+  ['PATCH', /^\/api\/agent\/v1\/tasks\/([^/]+)$/, async (req, res, [id], actor) => {
+    requireAgent(actor);
+    const task = updateTask(id, await readBody(req));
+    return send(res, 200, { task: shapeAgentTask(task) });
+  }],
+  ['DELETE', /^\/api\/agent\/v1\/tasks\/([^/]+)$/, async (req, res, [id], actor) => {
+    requireAgent(actor);
+    deleteTask(id);
+    return send(res, 200, { ok: true });
+  }],
+  ['POST', /^\/api\/agent\/v1\/tasks\/([^/]+)\/complete$/, async (req, res, [id], actor) => {
+    requireAgent(actor);
+    const body = await readBody(req);
+    const result = completeTask(id, { skip: !!body.skip });
+    const task = getTaskWithDeps(id);
+    return send(res, 200, { task: task ? shapeAgentTask(task) : null, nextTaskId: result.nextTaskId });
+  }],
+  ['POST', /^\/api\/agent\/v1\/tasks\/([^/]+)\/reopen$/, async (req, res, [id], actor) => {
+    requireAgent(actor);
+    reopenTask(id);
+    const task = getTaskWithDeps(id);
+    return send(res, 200, { task: task ? shapeAgentTask(task) : null });
+  }],
+  ['POST', /^\/api\/agent\/v1\/tasks\/([^/]+)\/notes$/, async (req, res, [id], actor) => {
+    requireAgent(actor);
+    const body = await readBody(req);
+    if (!String(body.body ?? body.text ?? '').trim()) throw new HttpError(400, 'A note needs text');
+    const noteId = addNote(id, String(body.body ?? body.text).trim());
+    return send(res, 201, { noteId, task: shapeAgentTask(getTaskWithDeps(id)) });
+  }],
+  ['GET', /^\/api\/agent\/v1\/fields$/, async (req, res, _p, actor) => {
+    requireAgent(actor);
+    return send(res, 200, { fields: getState().fields });
+  }],
+  ['POST', /^\/api\/agent\/v1\/fields$/, async (req, res, _p, actor) => {
+    requireAgent(actor);
+    const body = await readBody(req);
+    if (!String(body.name ?? '').trim()) throw new HttpError(400, 'A field needs a name');
+    const id = createField({ name: String(body.name).trim(), description: body.description, color: body.color, priorityUrgency: body.priorityUrgency });
+    return send(res, 201, { field: getState().fields.find((f) => f.id === id) || null });
+  }],
+  ['GET', /^\/api\/agent\/v1\/overview$/, async (req, res, _p, actor) => {
+    requireAgent(actor);
+    return send(res, 200, agentOverview());
+  }],
+];
+
+async function serveStatic(req, res, pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('Bad request');
+    return;
+  }
+  const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const file = path.resolve(PUBLIC, rel);
+  if (!file.startsWith(PUBLIC + path.sep) && file !== path.join(PUBLIC, 'index.html')) {
+    res.writeHead(403).end('Forbidden');
+    return;
+  }
+  try {
+    const data = await fs.readFile(file);
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+      'cache-control': 'no-store',
+    });
+    res.end(data);
+  } catch {
+    const html = await fs.readFile(path.join(PUBLIC, 'index.html'));
+    res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store' });
+    res.end(html);
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || HOST}`);
+  const pathname = url.pathname;
+
+  if (!pathname.startsWith('/api/')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+    return serveStatic(req, res, pathname);
+  }
+
+  for (const [method, pattern, handler] of routes) {
+    const m = pathname.match(pattern);
+    if (!m) continue;
+    if (method !== req.method) continue;
+    try {
+      // Every rule runs for one user: the session's, or the local mode's.
+      const actor = currentActor(req);
+      await withUser(actor.userId, () => handler(req, res, m.slice(1).map(decodeURIComponent), actor));
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      if (status === 500) console.error(err);
+      send(res, status, { error: err.message || 'Something went wrong' });
+    }
+    return;
+  }
+  send(res, 404, { error: 'No such endpoint' });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Mr. TaskField v${APP_VERSION} on http://${HOST}:${PORT}`);
+});
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    server.close(() => {
+      closeDb();
+      process.exit(0);
+    });
+    // A stuck keep-alive connection must not keep the process alive.
+    setTimeout(() => { closeDb(); process.exit(0); }, 3000).unref();
+  });
+}

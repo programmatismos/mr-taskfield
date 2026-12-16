@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window. It loads the local server and calls no plugin itself; the update check runs in Rust.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

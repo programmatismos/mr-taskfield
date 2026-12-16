@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Mr. TaskField",
+  "version": "0.0.2",
+  "identifier": "com.mrtaskfield.taskfield",
+  "build": {
+    "frontendDist": "../public"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/node"],
+    "resources": {
+      "../desktop/app/": "app/"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "active": true,
+      "endpoints": ["https://github.com/programmatismos/mr-taskfield/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJGQ0JGQkEyOTdDRDRDRUUKUldUdVRNMlhvdnZMTDFZcXI4dlk4MDNQYjUxbWQ5d2Nnd1FxcFFOanFkaTVwRXhOeHpMRXYzeGEK"
+    }
+  }
+}
