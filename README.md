@@ -89,6 +89,8 @@ export POLAR_PRODUCT_ID="your-product-id"
 export POLAR_WEBHOOK_SECRET="whsec_..."
 # export POLAR_SERVER="sandbox"            # use the Polar sandbox
 export POLAR_SUCCESS_URL="https://..."     # optional page after payment
+# export PUBLIC_PORT="4179"                # optional public edge for a tunnel
+# export TRUST_PROXY="1"                   # set when an HTTPS proxy sits in front
 # optional: email the licence key with Resend
 export RESEND_API_KEY="re_..."
 export MAIL_FROM="Mr. TaskField <licences@your-domain>"
@@ -106,10 +108,24 @@ address, unless you test with `onboarding@resend.dev` (see below).
 In the admin portal, add an order and click **Polar payment link**. Copy the
 link and send it to the customer. The link expires after 24 hours; click **New
 payment link** to make another. When the order says `paid` with a `via Polar`
-note, copy the key from the Licences tab and send it to the customer. Refund
+note, copy the key from the Licences tab and send it to the customer. The
+Orders tab shows a **Needs attention** card: pending orders whose payment link
+was made more than 10 minutes ago and was not paid yet, and paid orders whose
+key email failed. A newer link stays out of the card for 10 minutes, so a new
+order does not look like a problem. The row shows when the link was made. Click
+**Check Polar now** on a pending order to ask Polar for its order, in case a
+webhook was missed. A paid order found there gets its key at once. Refund
 Polar orders in the Polar dashboard. The portal does not refund them, so the
 money and the key stay in step. The webhook URL must be public over HTTPS; a
 server that only listens on `127.0.0.1` needs a tunnel or a public host.
+
+Do not point a tunnel at the app port: that puts the whole app on the internet.
+Set `PUBLIC_PORT` (for example `4179`) and point the tunnel at that port. The
+public edge answers only for the admin path and
+`/api/payments/polar/webhook`, and returns 404 for every other path. Set
+`TRUST_PROXY=1` when an HTTPS tunnel sits in front. The sign-in limit then uses
+the real caller address, and the admin cookie gets the `Secure` flag. Without
+`TRUST_PROXY`, forwarded headers are ignored.
 
 ### Test in the sandbox
 
@@ -128,19 +144,26 @@ export POLAR_SERVER="sandbox"
 export POLAR_ACCESS_TOKEN="polar_oat_..."
 export POLAR_PRODUCT_ID="prod_..."
 export POLAR_WEBHOOK_SECRET="whsec_..."   # from step 3
+export PUBLIC_PORT="4179"
+export TRUST_PROXY="1"
 MSYS2_ENV_CONV_EXCL='*' npm start
 ```
 
 `POLAR_SERVER=sandbox` sends API calls to the sandbox, not to production.
 Without `ADMIN_PATH` and `ADMIN_PASSWORD` the webhook route does not exist.
 `MSYS2_ENV_CONV_EXCL='*'` stops Git Bash on Windows from changing the
-`ADMIN_PATH` value. The log must show `[admin] Admin portal is on` and
-`[payments] Polar is on (sandbox)`.
+`ADMIN_PATH` value. The log must show `[admin] Admin portal is on`,
+`[admin] Public edge on http://127.0.0.1:4179 (admin path and Polar webhook
+only)` and `[payments] Polar is on (sandbox)`.
 
 3. Pick a webhook relay. Polar needs a public HTTPS URL for
    `/api/payments/polar/webhook`:
-   - Tunnel: run `cloudflared tunnel --url http://127.0.0.1:4178` and copy the
-     HTTPS address it prints. In the sandbox dashboard, add a webhook endpoint
+   - Tunnel: run `cloudflared tunnel --url http://127.0.0.1:4179` and copy the
+     HTTPS address it prints. Point the tunnel at `PUBLIC_PORT`, not the app
+     port, so only the admin portal and the webhook are reachable. Open the
+     portal through the tunnel address (`https://<address>/mtf-admin-test-9f3k/`)
+     to check the `Secure` cookie, or use `http://127.0.0.1:4178/...` locally.
+     In the sandbox dashboard, add a webhook endpoint
      at `https://<address>/api/payments/polar/webhook`, format Raw, events
      `order.paid` and `order.refunded`. Copy its signing secret into
      `POLAR_WEBHOOK_SECRET` and restart the server. A new quick tunnel gets a
@@ -156,8 +179,14 @@ Without `ADMIN_PATH` and `ADMIN_PASSWORD` the webhook route does not exist.
    any CVC. The order must show `paid` with a `via Polar` note and a licence
    key. The key must be active in the Licences tab.
 6. In the sandbox dashboard, refund the paid order. The order must show
-   `refunded` and the key must be revoked. A partial refund must leave the key
-   active.
+   `refunded` and the key must be revoked.
+7. To test a partial refund, pay for a new order, then refund part of it in the
+   sandbox dashboard. The order must stay `paid`, the key must stay active, and
+   the log must show `Partial refund on order ...; its licence stays active`.
+8. To test a cancelled order that gets paid, click **Cancel** on a pending
+   order that already has a payment link, then pay through that old link. The
+   order must become `paid` with a key, and the log must say to refund in Polar
+   to undo. Refund it in Polar to undo.
 
 ### Test licence emails
 
@@ -167,6 +196,15 @@ put the email address of your Resend account on the order. Such a key sends
 only to that address; it rejects other addresses with a `403`. After payment,
 the order must show `Key emailed`, and the email must hold the same key as the
 Licences tab. If the email fails, the order shows `Email failed`.
+
+To test a failed email, add an order with an email address that is not your
+Resend account (with `onboarding@resend.dev`) and pay it. Resend rejects it
+with `403`, the order shows `Email failed`, and the log shows `[email] Licence
+email failed for order ...`. Hover `Email failed` to see the error. To test a
+retry, click **Resend key** on a `Key emailed` order (with a verified domain,
+or with the test sender and your account address). The email must arrive
+again, the notice must say `Licence key emailed to the customer.`, and the
+order must keep `Key emailed`.
 
 If the Polar delivery log shows `403`, the secret does not match
 `POLAR_WEBHOOK_SECRET`, or your computer clock is more than 5 minutes off.

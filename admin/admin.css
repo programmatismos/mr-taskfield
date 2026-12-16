@@ -121,6 +121,15 @@ button.small { height: 26px; padding: 0 8px; font-size: 12px; }
   color: var(--bad-text);
 }
 
+.card.attention { border-color: #e7c46b; }
+.card.attention h3 { font-size: 12.5px; margin: 10px 0 6px; color: var(--warn-text); }
+.card.attention h3:first-of-type { margin-top: 0; }
+.attention-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.attention-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+.attention-list li > span:first-child { min-width: 0; }
+.attn-error { display: inline-block; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.attention-recent { margin: 10px 0 0; }
+
 .table-wrap {
   background: var(--surface);
   border: 1px solid var(--border);

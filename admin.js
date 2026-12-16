@@ -31,6 +31,8 @@ const COOKIE = 'mtf_admin';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 10;
+// A new payment link stays out of the Needs attention card for this long.
+const UNPAID_GRACE_MS = 10 * 60 * 1000;
 const WEBHOOK_PATH = '/api/payments/polar/webhook';
 const WEBHOOK_TOLERANCE_SECONDS = 300;
 
@@ -98,7 +100,7 @@ function parseText(value, max) {
   return text ? text.slice(0, max) : null;
 }
 
-export function setupAdmin({ basePath, password, readBody, readRawBody, send, callerIp, polar = null, email = null }) {
+export function setupAdmin({ basePath, password, readBody, readRawBody, send, callerIp, isHttps = (req) => Boolean(req.socket && req.socket.encrypted), polar = null, email = null }) {
   const cleanPath = String(basePath ?? '').trim().replace(/\/+$/, '');
   if (!/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(cleanPath)
     || cleanPath.length < 8
@@ -132,6 +134,7 @@ CREATE TABLE IF NOT EXISTS admin_orders (
   provider_order_id TEXT,
   checkout_id TEXT,
   checkout_url TEXT,
+  checkout_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   paid_at TEXT,
@@ -171,6 +174,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
     ['provider_order_id', 'TEXT'],
     ['checkout_id', 'TEXT'],
     ['checkout_url', 'TEXT'],
+    ['checkout_at', 'TEXT'],
     ['email_sent_at', 'TEXT'],
     ['email_error', 'TEXT'],
     ['email_claim_at', 'TEXT'],
@@ -205,12 +209,12 @@ CREATE TABLE IF NOT EXISTS payment_events (
   function setSessionCookie(req, res) {
     const exp = Date.now() + SESSION_TTL_MS;
     const sig = createHmac('sha256', sessionKey).update(String(exp)).digest('base64url');
-    const secure = req.socket && req.socket.encrypted ? '; Secure' : '';
+    const secure = isHttps(req) ? '; Secure' : '';
     res.setHeader('set-cookie', `${COOKIE}=${exp}.${sig}; Path=${base}; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secure}`);
   }
 
   function clearSessionCookie(req, res) {
-    const secure = req.socket && req.socket.encrypted ? '; Secure' : '';
+    const secure = isHttps(req) ? '; Secure' : '';
     res.setHeader('set-cookie', `${COOKIE}=; Path=${base}; HttpOnly; SameSite=Strict; Max-Age=0${secure}`);
   }
 
@@ -313,6 +317,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
       providerOrderId: o.provider_order_id ?? null,
       checkoutId: o.checkout_id ?? null,
       checkoutUrl: o.checkout_url ?? null,
+      checkoutAt: o.checkout_at ?? null,
       createdAt: o.created_at,
       updatedAt: o.updated_at,
       paidAt: o.paid_at,
@@ -432,8 +437,8 @@ CREATE TABLE IF NOT EXISTS payment_events (
       throw new HttpError(502, `Polar did not create the checkout (${response.status})${detail ? `: ${detail}` : ''}`);
     }
     const stamp = now();
-    const info = db.prepare("UPDATE admin_orders SET provider = 'polar', checkout_id = ?, checkout_url = ?, updated_at = ? WHERE id = ? AND status = 'pending'")
-      .run(String(data.id ?? ''), data.url, stamp, id);
+    const info = db.prepare("UPDATE admin_orders SET provider = 'polar', checkout_id = ?, checkout_url = ?, checkout_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'")
+      .run(String(data.id ?? ''), data.url, stamp, stamp, id);
     if (!info.changes) {
       const latest = getOrder(id);
       throw new HttpError(409, `This order is now ${latest.status}; the new payment link was not saved.`);
@@ -534,6 +539,62 @@ CREATE TABLE IF NOT EXISTS payment_events (
       provider_order_id = ?, checkout_id = COALESCE(?, checkout_id), paid_at = ?, updated_at = ? WHERE id = ?`)
       .run(licence.id, providerOrderId, checkoutId, stamp, stamp, order.id);
     return order.id;
+  }
+
+  // Ask Polar whether a pending order's payment link was paid, in case a webhook was missed.
+  async function checkOrderWithPolar(id) {
+    if (!polarCheckoutOn()) {
+      throw new HttpError(400, 'Polar checkout is not set. Set POLAR_ACCESS_TOKEN and POLAR_PRODUCT_ID.');
+    }
+    const order = getOrder(id);
+    if (order.status !== 'pending') throw new HttpError(400, `This order is ${order.status}; only a pending order can be checked with Polar`);
+    if (!order.checkout_id) throw new HttpError(400, 'This order has no payment link to check. Make a payment link first.');
+    let response;
+    try {
+      response = await fetch(`${polar.apiBase}/v1/orders/?checkout_id=${encodeURIComponent(order.checkout_id)}&limit=100`, {
+        headers: { authorization: `Bearer ${polar.accessToken}`, accept: 'application/json' },
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (err) {
+      throw new HttpError(502, `Could not reach Polar: ${err.message}`);
+    }
+    let data = {};
+    try { data = await response.json(); } catch { /* not JSON */ }
+    if (!response.ok) {
+      const detail = typeof data?.detail === 'string'
+        ? data.detail
+        : (data?.error_description || data?.error || data?.detail?.[0]?.msg || '');
+      throw new HttpError(502, `Polar did not answer the order check (${response.status})${detail ? `: ${detail}` : ''}`);
+    }
+    const items = Array.isArray(data?.items) ? data.items : [];
+    // A paid order wins over a refunded one. A partial refund still counts as paid.
+    const paid = items.find((item) => item?.status === 'paid' || item?.status === 'partially_refunded');
+    const refunded = paid ? null : items.find((item) => item?.status === 'refunded');
+    const found = paid || refunded;
+    if (!found) return { state: 'unpaid', issued: false };
+    if (!orderIsOurProduct(found)) {
+      console.warn(`[payments] Polar order ${found?.id ?? '?'} is not for product ${polar?.productId || '(not set)'}; no licence was issued`);
+      return { state: 'other', issued: false };
+    }
+    let emailOrderId = null;
+    const state = tx(() => {
+      const latest = getOrder(id);
+      if (!latest || latest.status !== 'pending') {
+        // A webhook got there first, or the order was cancelled while we asked.
+        if (latest?.status === 'paid') return 'paid';
+        if (latest?.status === 'refunded') return 'refunded';
+        return 'changed';
+      }
+      if (refunded) {
+        applyProviderPaid(found);
+        applyProviderRefunded(found);
+        return 'refunded';
+      }
+      emailOrderId = applyProviderPaid(found);
+      return 'paid';
+    });
+    if (emailOrderId) queueLicenceEmail(emailOrderId);
+    return { state, issued: Boolean(emailOrderId) };
   }
 
   function applyProviderRefunded(data) {
@@ -848,10 +909,23 @@ CREATE TABLE IF NOT EXISTS payment_events (
       };
     });
 
+    // Orders that need a look: unpaid payment links and paid orders whose key email
+    // failed. A link made in the last few minutes is left out so new orders do not
+    // look like problems. Orders with no recorded link time (made before it was
+    // stored) count as old.
+    const recentCutoff = new Date(Date.now() - UNPAID_GRACE_MS).toISOString();
+    const pendingLinks = orders.filter((o) => o.status === 'pending' && o.checkoutUrl);
+    const attention = {
+      unpaid: pendingLinks.filter((o) => !o.checkoutAt || o.checkoutAt <= recentCutoff).reverse(),
+      unpaidRecent: pendingLinks.filter((o) => o.checkoutAt && o.checkoutAt > recentCutoff).length,
+      emailFailed: emailOn() ? orders.filter((o) => o.status === 'paid' && o.emailError) : [],
+    };
+
     return {
       orders,
       licences,
       accounts,
+      attention,
       payments: {
         polar: {
           checkout: polarCheckoutOn(),
@@ -916,6 +990,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
 
     if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/email$/.exec(rest))) {
       const result = await sendLicenceEmail(decodeURIComponent(m[1]), { manual: true });
+      return send(res, 200, { ok: true, ...result });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/check$/.exec(rest))) {
+      const result = await checkOrderWithPolar(decodeURIComponent(m[1]));
       return send(res, 200, { ok: true, ...result });
     }
 
@@ -990,5 +1069,5 @@ CREATE TABLE IF NOT EXISTS payment_events (
     }
   }
 
-  return { basePath: base, handle, handleWebhook };
+  return { basePath: base, webhookPath: WEBHOOK_PATH, handle, handleWebhook };
 }

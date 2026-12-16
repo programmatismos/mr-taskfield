@@ -49,6 +49,20 @@ function callerIp(req) {
   return hops[hops.length - TRUST_PROXY] || socket;
 }
 
+/*
+ * True when the request used HTTPS, either directly or at a trusted proxy.
+ * X-Forwarded-Proto is only read with TRUST_PROXY set; the rightmost entry is
+ * what our own nearest proxy saw, so a value sent by the caller cannot add it.
+ */
+function requestIsHttps(req) {
+  if (req.socket && req.socket.encrypted) return true;
+  if (!TRUST_PROXY) return false;
+  const header = req.headers['x-forwarded-proto'];
+  if (!header) return false;
+  const hops = String(header).split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
+  return hops[hops.length - 1] === 'https';
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -806,6 +820,7 @@ if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
         readRawBody,
         send,
         callerIp,
+        isHttps: requestIsHttps,
         polar: polarConfig,
         email: emailConfig,
       });
@@ -816,7 +831,7 @@ if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || HOST}`);
   const pathname = url.pathname;
 
@@ -844,7 +859,49 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   send(res, 404, { error: 'No such endpoint' });
-});
+}
+
+const server = http.createServer(handleRequest);
+
+/*
+ * Optional public edge for a tunnel (PUBLIC_PORT). It answers only for the
+ * admin portal and the Polar webhook, so the app, its pages and its API never
+ * reach the internet through the tunnel. Every other path gets a plain 404.
+ */
+let publicServer = null;
+if (process.env.PUBLIC_PORT) {
+  const publicPort = Number(process.env.PUBLIC_PORT);
+  if (!adminPortal) {
+    console.warn('[admin] PUBLIC_PORT is set but the admin portal is off, so no public edge was started.');
+  } else if (!Number.isInteger(publicPort) || publicPort < 1 || publicPort > 65535 || publicPort === PORT) {
+    console.warn('[admin] PUBLIC_PORT must be a port number that differs from PORT; no public edge was started.');
+  } else {
+    publicServer = http.createServer(async (req, res) => {
+      try {
+        const pathname = new URL(req.url, `http://${req.headers.host || HOST}`).pathname;
+        const base = adminPortal.basePath;
+        if (pathname === base || pathname.startsWith(`${base}/`)) {
+          await adminPortal.handle(req, res, pathname);
+          return;
+        }
+        if (pathname === adminPortal.webhookPath) {
+          const handled = await adminPortal.handleWebhook(req, res, pathname);
+          if (!handled && !res.headersSent) res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('Not found');
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('Not found');
+      } catch (err) {
+        console.error('[admin] Public edge request failed:', err);
+        if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('Server error');
+        else res.end();
+      }
+    });
+    publicServer.on('error', (err) => console.error(`[admin] Public edge failed to start: ${err.message}`));
+    publicServer.listen(publicPort, HOST, () => {
+      console.log(`[admin] Public edge on http://${HOST}:${publicPort} (admin path and Polar webhook only)`);
+    });
+  }
+}
 
 server.listen(PORT, HOST, () => {
   console.log(`Mr. TaskField v${APP_VERSION} on http://${HOST}:${PORT}`);
@@ -852,6 +909,7 @@ server.listen(PORT, HOST, () => {
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
+    if (publicServer) publicServer.close();
     server.close(() => {
       closeDb();
       process.exit(0);

@@ -64,6 +64,36 @@ function loginView() {
   </div>`;
 }
 
+function attentionView(data) {
+  const unpaid = data.attention?.unpaid ?? [];
+  const failed = data.attention?.emailFailed ?? [];
+  const recent = data.attention?.unpaidRecent ?? 0;
+  if (!unpaid.length && !failed.length) return '';
+  const unpaidList = unpaid.length
+    ? `<h3>Payment link not paid yet (${unpaid.length})</h3>
+      <ul class="attention-list">${unpaid.map((o) => `<li>
+        <span><strong>${esc(o.customerEmail)}</strong> · ${esc(money(o.amountCents, o.currency))} · ${esc(o.checkoutAt ? `link made ${fmtDateTime(o.checkoutAt)}` : `order added ${fmtDateTime(o.createdAt)}`)}</span>
+        <button type="button" class="small" data-action="check-order" data-id="${esc(o.id)}">Check Polar now</button>
+      </li>`).join('')}</ul>`
+    : '';
+  const failedList = failed.length
+    ? `<h3>Paid orders with an email failure (${failed.length})</h3>
+      <ul class="attention-list">${failed.map((o) => `<li>
+        <span><strong>${esc(o.customerEmail)}</strong> · ${esc(money(o.amountCents, o.currency))} · <span class="attn-error muted small" title="${esc(o.emailError)}">${esc(o.emailError)}</span></span>
+        <button type="button" class="small" data-action="email-order" data-id="${esc(o.id)}">${o.emailSentAt ? 'Resend key' : 'Email key'}</button>
+      </li>`).join('')}</ul>`
+    : '';
+  const recentNote = recent
+    ? `<p class="muted small attention-recent">${recent === 1 ? '1 new payment link was' : `${recent} new payment links were`} made in the last 10 minutes. ${recent === 1 ? 'It shows' : 'They show'} here after 10 minutes if still unpaid.</p>`
+    : '';
+  return `<div class="card attention">
+      <h2>Needs attention</h2>
+      ${unpaidList}
+      ${failedList}
+      ${recentNote}
+    </div>`;
+}
+
 function ordersView(data) {
   const polarOn = Boolean(data.payments?.polar?.checkout);
   const emailOn = Boolean(data.payments?.email);
@@ -76,6 +106,7 @@ function ordersView(data) {
         actions += `<button type="button" class="small" data-action="checkout-order" data-id="${esc(o.id)}">${o.checkoutUrl ? 'New payment link' : 'Polar payment link'}</button>`;
       }
       if (o.checkoutUrl) actions += `<button type="button" class="small" data-copy="${esc(o.checkoutUrl)}">Copy payment link</button>`;
+      if (polarOn && o.checkoutUrl) actions += `<button type="button" class="small" data-action="check-order" data-id="${esc(o.id)}">Check Polar now</button>`;
     } else if (o.status === 'paid') {
       actions = o.provider === 'polar'
         ? '<span class="muted small">Refund in Polar; the key revokes by itself</span>'
@@ -102,7 +133,7 @@ function ordersView(data) {
     </tr>`;
   }).join('');
 
-  return `<form class="card grid-form" data-form="new-order">
+  return `${attentionView(data)}<form class="card grid-form" data-form="new-order">
       <h2>New order</h2>
       ${polarOn ? `<p class="wide muted small">Add the order, then use "Polar payment link" to create a checkout link for the customer. Payment marks the order paid${emailOn ? ', issues the key and emails it to the customer.' : ' and issues the key by itself.'}</p>` : ''}
       <label>Customer email <input name="customerEmail" type="email" required></label>
@@ -258,6 +289,14 @@ document.addEventListener('click', (event) => {
     run(async () => { await api(`orders/${enc}/checkout`, { method: 'POST', body: {} }); }, 'Payment link created. Copy it and send it to the customer.');
   } else if (action === 'email-order') {
     run(async () => api(`orders/${enc}/email`, { method: 'POST', body: {} }), (res) => (res?.sent ? 'Licence key emailed to the customer.' : 'No email was sent.'));
+  } else if (action === 'check-order') {
+    run(async () => api(`orders/${enc}/check`, { method: 'POST', body: {} }), (res) => {
+      if (res?.state === 'paid') return res.issued ? 'Polar shows this order paid. The key was issued.' : 'Polar shows this order paid.';
+      if (res?.state === 'refunded') return 'Polar shows this order paid and then refunded. The order is refunded and its key is revoked.';
+      if (res?.state === 'other') return 'Polar shows an order for another product. No licence was issued.';
+      if (res?.state === 'changed') return 'This order changed while checking. Check the list again.';
+      return 'Polar shows no payment for this link yet.';
+    });
   } else if (action === 'cancel-order') {
     if (!confirm('Cancel this pending order?')) return;
     run(async () => { await api(`orders/${enc}/cancel`, { method: 'POST', body: {} }); }, 'Order cancelled.');
