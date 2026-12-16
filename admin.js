@@ -1,0 +1,521 @@
+/*
+ * Admin portal: licences and orders.
+ *
+ * It is off unless both ADMIN_PATH and ADMIN_PASSWORD are set in the environment.
+ * Customers get no link to it: the server imports this module only when it is
+ * configured, and the desktop bundle leaves it out. The path is a secret, but the
+ * password is the lock: every admin API call needs a signed session cookie.
+ *
+ * An order is a record kept by hand. Marking it paid signs a licence key for the
+ * customer; refunding it revokes that key and the activation it holds. Issued
+ * keys are rebuilt from their stored fields (id, seats, expiry); the raw key is
+ * never stored in the database.
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { db, HttpError, tx } from './db.js';
+import { signLicenseKey } from './account.js';
+import { enforceSeats } from './auth.js';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const ADMIN_DIR = path.join(ROOT, 'admin');
+const COOKIE = 'mtf_admin';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 10;
+
+const FILES = {
+  'index.html': 'text/html; charset=utf-8',
+  'admin.css': 'text/css; charset=utf-8',
+  'admin.js': 'text/javascript; charset=utf-8',
+};
+
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const now = () => new Date().toISOString();
+const sha = (value) => createHash('sha256').update(value).digest('hex');
+
+function readCookie(req, name) {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    try { return decodeURIComponent(part.slice(eq + 1).trim()); } catch { return null; }
+  }
+  return null;
+}
+
+function parseEmail(value) {
+  const email = String(value ?? '').trim().toLowerCase();
+  if (!EMAIL.test(email) || email.length > 254) throw new HttpError(400, 'Enter a valid customer email');
+  return email;
+}
+
+function parseSeats(value) {
+  const n = Number(value ?? 1);
+  if (!Number.isInteger(n) || n < 1 || n > 100) throw new HttpError(400, 'Seats must be a whole number from 1 to 100');
+  return n;
+}
+
+function parseCents(value) {
+  if (value === '' || value === null || value === undefined) return 0;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) throw new HttpError(400, 'Amount must be zero or more');
+  const cents = Math.round(n * 100);
+  if (cents > 100_000_000) throw new HttpError(400, 'Amount is too large');
+  return cents;
+}
+
+function parseCurrency(value) {
+  const code = String(value ?? 'USD').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(code)) throw new HttpError(400, 'Currency must be a 3-letter code');
+  return code;
+}
+
+function parseExpiry(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+  const when = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(`${raw}T23:59:59.999Z`) : new Date(raw);
+  if (Number.isNaN(when.getTime())) throw new HttpError(400, 'Expiry must be a valid date');
+  return when.toISOString();
+}
+
+function parseText(value, max) {
+  const text = String(value ?? '').trim();
+  return text ? text.slice(0, max) : null;
+}
+
+export function setupAdmin({ basePath, password, readBody, send, callerIp }) {
+  const cleanPath = String(basePath ?? '').trim().replace(/\/+$/, '');
+  if (!/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(cleanPath)
+    || cleanPath.length < 8
+    || cleanPath.split('/')[1].toLowerCase() === 'api') {
+    throw new Error('ADMIN_PATH must start with /, use only letters, numbers, - and _, be at least 8 characters long, and not start with /api');
+  }
+  if (typeof password !== 'string' || password.length < 12) {
+    throw new Error('ADMIN_PASSWORD must have at least 12 characters');
+  }
+
+  const base = cleanPath;
+  const passwordDigest = createHash('sha256').update(password).digest();
+  // A fresh key per server run: a restart signs the admin out everywhere.
+  const sessionKey = randomBytes(32);
+  const revokedSessions = new Set();
+  const failures = new Map();
+
+  db.exec(`
+CREATE TABLE IF NOT EXISTS admin_orders (
+  id TEXT PRIMARY KEY,
+  customer_email TEXT NOT NULL,
+  customer_name TEXT,
+  seats INTEGER NOT NULL DEFAULT 1,
+  amount_cents INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  expires_at TEXT,
+  notes TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  licence_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  paid_at TEXT,
+  refunded_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS admin_licences (
+  id TEXT PRIMARY KEY,
+  customer_email TEXT NOT NULL,
+  plan TEXT NOT NULL DEFAULT 'pro',
+  seats INTEGER NOT NULL DEFAULT 1,
+  expires_at TEXT,
+  order_id TEXT,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT,
+  revoked_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_licences_order ON admin_licences(order_id);
+`);
+
+  // account.js adds this column on first account use; the overview reads it directly.
+  const userColumns = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (userColumns.length && !userColumns.includes('display_name')) db.exec('ALTER TABLE users ADD COLUMN display_name TEXT');
+
+  /* ---------- session ---------- */
+
+  function signedIn(req) {
+    const raw = readCookie(req, COOKIE);
+    if (!raw || revokedSessions.has(raw)) return false;
+    const dot = raw.lastIndexOf('.');
+    if (dot < 1) return false;
+    const exp = Number(raw.slice(0, dot));
+    if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+    const expected = createHmac('sha256', sessionKey).update(String(exp)).digest('base64url');
+    const a = Buffer.from(raw.slice(dot + 1));
+    const b = Buffer.from(expected);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  function setSessionCookie(req, res) {
+    const exp = Date.now() + SESSION_TTL_MS;
+    const sig = createHmac('sha256', sessionKey).update(String(exp)).digest('base64url');
+    const secure = req.socket && req.socket.encrypted ? '; Secure' : '';
+    res.setHeader('set-cookie', `${COOKIE}=${exp}.${sig}; Path=${base}; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secure}`);
+  }
+
+  function clearSessionCookie(req, res) {
+    const secure = req.socket && req.socket.encrypted ? '; Secure' : '';
+    res.setHeader('set-cookie', `${COOKIE}=; Path=${base}; HttpOnly; SameSite=Strict; Max-Age=0${secure}`);
+  }
+
+  function blockedFor(ip) {
+    const entry = failures.get(ip);
+    if (!entry) return 0;
+    if (Date.now() >= entry.resetAt) { failures.delete(ip); return 0; }
+    return entry.count >= LOGIN_MAX_FAILURES ? entry.resetAt - Date.now() : 0;
+  }
+
+  function recordFailure(ip) {
+    const entry = failures.get(ip);
+    if (!entry || Date.now() >= entry.resetAt) failures.set(ip, { count: 1, resetAt: Date.now() + LOGIN_WINDOW_MS });
+    else entry.count += 1;
+  }
+
+  /* ---------- licences ---------- */
+
+  const keyForLicence = (row) => signLicenseKey({ id: row.id, plan: row.plan, seats: row.seats, exp: row.expires_at });
+
+  function insertLicence({ customer_email, seats, expires_at, order_id }) {
+    const id = `lic-${randomUUID()}`;
+    db.prepare(`INSERT INTO admin_licences (id, customer_email, plan, seats, expires_at, order_id, created_at)
+      VALUES (?,?,?,?,?,?,?)`).run(id, customer_email, 'pro', seats, expires_at, order_id ?? null, now());
+    return db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(id);
+  }
+
+  function publicLicence(row) {
+    const key = keyForLicence(row);
+    const hash = sha(key);
+    const stamp = now();
+    const activation = db.prepare(`SELECT l.id AS activation_id, l.activated_at, u.email
+      FROM licenses l JOIN users u ON u.id = l.user_id
+      WHERE l.key_hash = ? AND l.revoked_at IS NULL ORDER BY l.activated_at DESC LIMIT 1`).get(hash);
+    const status = row.revoked_at ? 'revoked' : (row.expires_at && row.expires_at <= stamp ? 'expired' : 'active');
+    return {
+      id: row.id,
+      customerEmail: row.customer_email,
+      plan: row.plan,
+      seats: row.seats,
+      expiresAt: row.expires_at,
+      orderId: row.order_id,
+      createdAt: row.created_at,
+      revokedAt: row.revoked_at,
+      revokedReason: row.revoked_reason,
+      status,
+      key,
+      hint: key.slice(-4),
+      activatedBy: activation ? activation.email : null,
+      activationId: activation ? activation.activation_id : null,
+    };
+  }
+
+  /*
+   * A revoked key stays blocked even though its signature is still valid, and any
+   * account using it drops to free in the same transaction. enforceSeats then
+   * signs out the devices the smaller plan no longer covers.
+   */
+  function revokeKeyHash(hash, reason) {
+    const stamp = now();
+    db.prepare(`INSERT INTO revoked_keys (key_hash, revoked_at, reason) VALUES (?,?,?)
+      ON CONFLICT(key_hash) DO UPDATE SET revoked_at = excluded.revoked_at, reason = excluded.reason`)
+      .run(hash, stamp, reason);
+    const userIds = db.prepare('SELECT DISTINCT user_id FROM licenses WHERE key_hash = ? AND revoked_at IS NULL')
+      .all(hash).map((r) => r.user_id);
+    db.prepare('UPDATE licenses SET revoked_at = ? WHERE key_hash = ? AND revoked_at IS NULL').run(stamp, hash);
+    for (const userId of userIds) enforceSeats(userId);
+  }
+
+  function revokeLicenceRow(licenceId, reason) {
+    const licence = db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(licenceId);
+    if (!licence) return;
+    if (!licence.revoked_at) {
+      db.prepare('UPDATE admin_licences SET revoked_at = ?, revoked_reason = ? WHERE id = ?').run(now(), reason, licenceId);
+    }
+    revokeKeyHash(sha(keyForLicence(licence)), reason);
+  }
+
+  /* ---------- orders ---------- */
+
+  function getOrder(id) {
+    const order = db.prepare('SELECT * FROM admin_orders WHERE id = ?').get(id);
+    if (!order) throw new HttpError(404, 'No such order');
+    return order;
+  }
+
+  function shapeOrder(o, licence) {
+    return {
+      id: o.id,
+      customerEmail: o.customer_email,
+      customerName: o.customer_name,
+      seats: o.seats,
+      amountCents: o.amount_cents,
+      currency: o.currency,
+      expiresAt: o.expires_at,
+      notes: o.notes,
+      status: o.status,
+      licenceId: o.licence_id,
+      createdAt: o.created_at,
+      updatedAt: o.updated_at,
+      paidAt: o.paid_at,
+      refundedAt: o.refunded_at,
+      licence: licence ?? null,
+    };
+  }
+
+  function createOrder(body) {
+    const id = `ord-${randomUUID()}`;
+    const stamp = now();
+    db.prepare(`INSERT INTO admin_orders
+      (id, customer_email, customer_name, seats, amount_cents, currency, expires_at, notes, status, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+      id,
+      parseEmail(body.customerEmail),
+      parseText(body.customerName, 120),
+      parseSeats(body.seats),
+      parseCents(body.amount),
+      parseCurrency(body.currency),
+      parseExpiry(body.expiresAt),
+      parseText(body.notes, 1000),
+      'pending',
+      stamp,
+      stamp,
+    );
+    return shapeOrder(getOrder(id), null);
+  }
+
+  function markOrderPaid(id) {
+    return tx(() => {
+      const order = getOrder(id);
+      if (order.status === 'paid') return;
+      if (order.status !== 'pending') throw new HttpError(400, `This order is ${order.status} and cannot be marked paid`);
+      const licence = insertLicence({
+        customer_email: order.customer_email,
+        seats: order.seats,
+        expires_at: order.expires_at,
+        order_id: order.id,
+      });
+      const stamp = now();
+      db.prepare(`UPDATE admin_orders SET status = 'paid', licence_id = ?, paid_at = ?, updated_at = ? WHERE id = ?`)
+        .run(licence.id, stamp, stamp, id);
+    });
+  }
+
+  function refundOrder(id) {
+    return tx(() => {
+      const order = getOrder(id);
+      if (order.status !== 'paid') throw new HttpError(400, 'Only a paid order can be refunded');
+      const stamp = now();
+      db.prepare(`UPDATE admin_orders SET status = 'refunded', refunded_at = ?, updated_at = ? WHERE id = ?`).run(stamp, stamp, id);
+      if (order.licence_id) revokeLicenceRow(order.licence_id, 'refund');
+    });
+  }
+
+  function cancelOrder(id) {
+    const order = getOrder(id);
+    if (order.status !== 'pending') throw new HttpError(400, 'Only a pending order can be cancelled. Refund a paid order instead.');
+    db.prepare("UPDATE admin_orders SET status = 'cancelled', updated_at = ? WHERE id = ?").run(now(), id);
+  }
+
+  function issueLicence(body) {
+    return tx(() => insertLicence({
+      customer_email: parseEmail(body.customerEmail),
+      seats: parseSeats(body.seats),
+      expires_at: parseExpiry(body.expiresAt),
+      order_id: null,
+    }));
+  }
+
+  function revokeLicence(id) {
+    return tx(() => {
+      const licence = db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(id);
+      if (!licence) throw new HttpError(404, 'No such licence');
+      if (licence.revoked_at) throw new HttpError(400, 'This licence is already revoked');
+      revokeLicenceRow(id, 'admin');
+    });
+  }
+
+  function deactivateActivation(activationId) {
+    return tx(() => {
+      const row = db.prepare('SELECT * FROM licenses WHERE id = ?').get(activationId);
+      if (!row) throw new HttpError(404, 'No such licence activation');
+      if (!row.revoked_at) {
+        db.prepare('UPDATE licenses SET revoked_at = ? WHERE id = ?').run(now(), activationId);
+        enforceSeats(row.user_id);
+      }
+    });
+  }
+
+  /* ---------- reads ---------- */
+
+  function overview() {
+    const licences = db.prepare('SELECT * FROM admin_licences ORDER BY created_at DESC').all().map(publicLicence);
+    const byId = new Map(licences.map((l) => [l.id, l]));
+    const orders = db.prepare('SELECT * FROM admin_orders ORDER BY created_at DESC').all()
+      .map((o) => shapeOrder(o, o.licence_id ? (byId.get(o.licence_id) ?? null) : null));
+
+    const stamp = now();
+    const accounts = db.prepare(`SELECT u.id, u.email, u.display_name, u.created_at, u.last_seen_at,
+        (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id AND d.revoked_at IS NULL) AS live_devices,
+        l.id AS licence_row_id, l.key_hint, l.seats, l.expires_at, l.activated_at
+      FROM users u
+      LEFT JOIN licenses l ON l.id = (
+        SELECT l2.id FROM licenses l2 WHERE l2.user_id = u.id AND l2.revoked_at IS NULL
+        ORDER BY l2.activated_at DESC LIMIT 1
+      )
+      ORDER BY u.created_at DESC`).all().map((u) => {
+      const licence = u.licence_row_id ? {
+        activationId: u.licence_row_id,
+        hint: u.key_hint,
+        seats: u.seats,
+        expiresAt: u.expires_at,
+        activatedAt: u.activated_at,
+        expired: !!(u.expires_at && u.expires_at <= stamp),
+      } : null;
+      const active = !!(licence && !licence.expired);
+      return {
+        id: u.id,
+        email: u.email,
+        name: u.display_name ?? null,
+        createdAt: u.created_at,
+        lastSeenAt: u.last_seen_at ?? null,
+        liveDevices: u.live_devices,
+        plan: active ? 'pro' : 'free',
+        licence,
+      };
+    });
+
+    return { orders, licences, accounts };
+  }
+
+  /* ---------- HTTP ---------- */
+
+  async function handleApi(req, res, rest) {
+    const method = req.method;
+
+    if (rest === '/api/session' && method === 'GET') {
+      return send(res, 200, { signedIn: signedIn(req) });
+    }
+
+    if (rest === '/api/login' && method === 'POST') {
+      const ip = callerIp(req);
+      const blocked = blockedFor(ip);
+      if (blocked) {
+        res.setHeader('retry-after', String(Math.ceil(blocked / 1000)));
+        throw new HttpError(429, 'Too many attempts. Try again later.');
+      }
+      const body = await readBody(req);
+      const given = createHash('sha256').update(String(body?.password ?? '')).digest();
+      if (!timingSafeEqual(given, passwordDigest)) {
+        recordFailure(ip);
+        throw new HttpError(401, 'Wrong password');
+      }
+      failures.delete(ip);
+      setSessionCookie(req, res);
+      return send(res, 200, { ok: true });
+    }
+
+    if (rest === '/api/logout' && method === 'POST') {
+      const raw = readCookie(req, COOKIE);
+      if (raw) revokedSessions.add(raw);
+      clearSessionCookie(req, res);
+      return send(res, 200, { ok: true });
+    }
+
+    if (!signedIn(req)) throw new HttpError(401, 'Sign in first');
+
+    if (rest === '/api/overview' && method === 'GET') {
+      return send(res, 200, overview());
+    }
+
+    if (rest === '/api/orders' && method === 'POST') {
+      const order = createOrder((await readBody(req)) ?? {});
+      return send(res, 201, { ok: true, order });
+    }
+
+    let m;
+    if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/(pay|refund|cancel)$/.exec(rest))) {
+      const id = decodeURIComponent(m[1]);
+      if (m[2] === 'pay') markOrderPaid(id);
+      if (m[2] === 'refund') refundOrder(id);
+      if (m[2] === 'cancel') cancelOrder(id);
+      return send(res, 200, { ok: true });
+    }
+
+    if (rest === '/api/licences' && method === 'POST') {
+      const licence = issueLicence((await readBody(req)) ?? {});
+      return send(res, 201, { ok: true, licence: publicLicence(licence) });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/licences\/([^/]+)\/revoke$/.exec(rest))) {
+      revokeLicence(decodeURIComponent(m[1]));
+      return send(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/accounts\/([^/]+)\/deactivate$/.exec(rest))) {
+      deactivateActivation(decodeURIComponent(m[1]));
+      return send(res, 200, { ok: true });
+    }
+
+    throw new HttpError(404, 'No such endpoint');
+  }
+
+  async function serveStatic(res, req, name) {
+    const type = FILES[name];
+    if (!type) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }).end('Not found');
+      return;
+    }
+    const data = await fs.readFile(path.join(ADMIN_DIR, name));
+    const headers = {
+      'content-type': type,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      'referrer-policy': 'no-referrer',
+    };
+    if (name.endsWith('.html')) headers['content-security-policy'] = CSP;
+    res.writeHead(200, headers);
+    res.end(req.method === 'HEAD' ? undefined : data);
+  }
+
+  async function handle(req, res, pathname) {
+    if (pathname !== base && !pathname.startsWith(`${base}/`)) return false;
+    try {
+      if (pathname === base) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return true; }
+        res.writeHead(302, { location: `${base}/`, 'cache-control': 'no-store' });
+        res.end();
+        return true;
+      }
+      const rest = pathname.slice(base.length);
+      if (!rest.startsWith('/api/')) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return true; }
+        await serveStatic(res, req, rest === '/' ? 'index.html' : rest.slice(1));
+        return true;
+      }
+      await handleApi(req, res, rest);
+      return true;
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      if (status === 500) console.error(err);
+      if (res.headersSent) { res.end(); return true; }
+      send(res, status, { error: err.message || 'Something went wrong' });
+      return true;
+    }
+  }
+
+  return { basePath: base, handle };
+}

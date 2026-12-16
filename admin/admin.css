@@ -1,0 +1,165 @@
+:root {
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --border: #dde2e8;
+  --text: #1c2430;
+  --muted: #657084;
+  --primary: #2f5fd0;
+  --primary-text: #ffffff;
+  --danger: #b42318;
+  --ok-bg: #e6f4ea;
+  --ok-text: #1e6b34;
+  --warn-bg: #fff3d6;
+  --warn-text: #7a4b00;
+  --bad-bg: #fde8e6;
+  --bad-text: #9b1c14;
+  --neutral-bg: #eef1f5;
+  --neutral-text: #4a5568;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+.admin-app { max-width: 1280px; margin: 0 auto; padding: 20px 24px 48px; }
+.center { text-align: center; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.num { text-align: right; white-space: nowrap; }
+
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 12px; }
+
+.login-wrap { display: flex; justify-content: center; padding-top: 12vh; }
+.login { width: 100%; max-width: 380px; }
+.login h1 { margin-bottom: 6px; }
+.login p { margin: 0 0 14px; }
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+
+input {
+  height: 34px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  min-width: 0;
+}
+
+input:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+
+button {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+button:hover { border-color: var(--muted); }
+button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
+button.danger { color: var(--danger); border-color: #e3b5b0; }
+button.small { height: 26px; padding: 0 8px; font-size: 12px; }
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+.tabs button.active { background: var(--text); border-color: var(--text); color: var(--surface); }
+
+.grid-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.grid-form h2 { grid-column: 1 / -1; margin-bottom: 2px; }
+.grid-form .wide { grid-column: 1 / -1; }
+.grid-form .actions { display: flex; justify-content: flex-start; }
+
+.notice {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.error {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+
+.table-wrap {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-x: auto;
+}
+
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 9px 10px; text-align: left; vertical-align: top; font-size: 13px; }
+th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); background: #fafbfc; border-bottom: 1px solid var(--border); white-space: nowrap; }
+tbody tr + tr td { border-top: 1px solid var(--border); }
+td .actions-cell { white-space: nowrap; }
+td .actions-cell button + button { margin-left: 4px; }
+.empty { padding: 20px; text-align: center; color: var(--muted); }
+
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--neutral-bg);
+  color: var(--neutral-text);
+}
+.badge.paid, .badge.active, .badge.pro { background: var(--ok-bg); color: var(--ok-text); }
+.badge.pending { background: var(--warn-bg); color: var(--warn-text); }
+.badge.refunded, .badge.revoked { background: var(--bad-bg); color: var(--bad-text); }
+.badge.expired, .badge.cancelled, .badge.free { background: var(--neutral-bg); color: var(--neutral-text); }
+
+.key-cell { max-width: 360px; }
+.key {
+  display: block;
+  font: 11.5px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace;
+  word-break: break-all;
+  color: var(--text);
+  margin-bottom: 4px;
+}
+
+@media (max-width: 640px) {
+  .admin-app { padding: 14px 12px 32px; }
+}

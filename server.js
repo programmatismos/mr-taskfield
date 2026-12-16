@@ -730,9 +730,34 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
+// The admin portal exists only when both env vars are set. Without them this
+// module is never loaded and every admin URL behaves like an ordinary app URL.
+let adminPortal = null;
+if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
+  if (!process.env.ADMIN_PATH || !process.env.ADMIN_PASSWORD) {
+    console.warn('[admin] Set both ADMIN_PATH and ADMIN_PASSWORD to turn on the admin portal; it is off.');
+  } else {
+    try {
+      const { setupAdmin } = await import('./admin.js');
+      adminPortal = setupAdmin({
+        basePath: process.env.ADMIN_PATH,
+        password: process.env.ADMIN_PASSWORD,
+        readBody,
+        send,
+        callerIp,
+      });
+      console.log('[admin] Admin portal is on');
+    } catch (err) {
+      console.error(`[admin] Admin portal is off: ${err.message}`);
+    }
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || HOST}`);
   const pathname = url.pathname;
+
+  if (adminPortal && await adminPortal.handle(req, res, pathname)) return;
 
   if (!pathname.startsWith('/api/')) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }

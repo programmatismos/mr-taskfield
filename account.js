@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS local_adoption (
   fields INTEGER NOT NULL,
   tasks INTEGER NOT NULL
 );
+
+-- Keys an admin revoked: blocked at activation even though the signature is valid.
+CREATE TABLE IF NOT EXISTS revoked_keys (
+  key_hash TEXT PRIMARY KEY,
+  revoked_at TEXT NOT NULL,
+  reason TEXT
+);
 `);
 
 /* ---------- keys ---------- */
@@ -276,6 +283,10 @@ export function setDisplayName(userId, value) {
 export function activateLicense(userId, key) {
   requireUser(userId);
   const licence = readLicenseKey(key);
+
+  if (db.prepare('SELECT 1 FROM revoked_keys WHERE key_hash = ?').get(licence.hash)) {
+    throw new HttpError(403, 'That licence key has been revoked');
+  }
 
   const holder = db.prepare('SELECT user_id FROM licenses WHERE key_hash = ? AND revoked_at IS NULL').get(licence.hash);
   if (holder && holder.user_id !== userId) throw new HttpError(409, 'That key is already active on another account');
