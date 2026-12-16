@@ -89,11 +89,22 @@ This setup uses Microsoft Azure Artifact Signing (it was called Trusted Signing)
 
 The Basic plan costs about $9.99 a month for 5,000 signatures.
 
-If Azure Artifact Signing is not open to you, get an OV code signing certificate
-from a CA (for example SSL.com, Certum, DigiCert or Sectigo). The private key must
-live on a hardware token or in the CA's cloud signing service. Do not pay more for
-EV: it no longer skips SmartScreen. Then we change the signing command to match
-that CA's tool.
+### Signing routes
+
+`scripts/sign-windows.ps1` has two routes, picked by `MTF_SIGN_MODE`:
+
+- `azure` (the default): Azure Artifact Signing, as set up above.
+- `cert`: a certificate that is already in the Windows certificate store. This
+  works for an OV certificate from a CA (for example SSL.com, Certum, DigiCert or
+  Sectigo) when its private key is on a hardware token or in the CA's cloud
+  signing service. Install the token or key client so the certificate and its
+  private key show up in the store. Do not pay more for EV: it no longer skips
+  SmartScreen.
+
+  Set `MTF_SIGN_MODE=cert` and `MTF_SIGN_THUMBPRINT` to the 40 hex character SHA1
+  thumbprint of the certificate. To find it, open `certmgr.msc`, look under
+  Personal → Certificates, open the certificate, and read the Thumbprint on the
+  Details tab. The timestamp server is `http://timestamp.digicert.com`.
 
 ### Build a signed release
 
@@ -105,6 +116,17 @@ export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 export MTF_SIGN_ENDPOINT="https://eus.codesigning.azure.net"
 export MTF_SIGN_ACCOUNT="your-account"
 export MTF_SIGN_PROFILE="your-profile"
+npm run desktop:release-signed
+```
+
+For the `cert` route, set `MTF_SIGN_MODE=cert` and `MTF_SIGN_THUMBPRINT` instead
+of the three Azure values:
+
+```bash
+export TAURI_SIGNING_PRIVATE_KEY="$USERPROFILE/.tauri/mr-taskfield.key"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+export MTF_SIGN_MODE="cert"
+export MTF_SIGN_THUMBPRINT="A1B1A2B2A3B3A4B4A5B5A6B6A7B7A8B8A9B9A0B0"
 npm run desktop:release-signed
 ```
 
