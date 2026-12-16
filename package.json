@@ -2,6 +2,7 @@
   "name": "mr-taskfield",
   "version": "0.0.2",
   "private": true,
+  "license": "MIT",
   "description": "Mr. TaskField — Always knows what’s next.",
   "type": "module",
   "scripts": {

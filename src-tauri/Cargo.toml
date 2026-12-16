@@ -2,6 +2,7 @@
 name = "mr-taskfield"
 version = "0.0.2"
 description = "Mr. TaskField"
+license = "MIT"
 edition = "2021"
 
 [build-dependencies]
