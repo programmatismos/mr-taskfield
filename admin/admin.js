@@ -39,8 +39,8 @@ async function refresh() {
 async function run(fn, okMessage) {
   try {
     state.error = '';
-    await fn();
-    state.message = okMessage || '';
+    const out = await fn();
+    state.message = typeof okMessage === 'function' ? okMessage(out) : (okMessage || '');
     await refresh();
   } catch (err) {
     state.message = '';
@@ -84,13 +84,19 @@ function ordersView(data) {
         actions += `<button type="button" class="small" data-action="email-order" data-id="${esc(o.id)}">${o.emailSentAt ? 'Resend key' : 'Email key'}</button>`;
       }
     }
+    let emailNote = '';
+    if (o.emailSentAt) emailNote += '<br><span class="muted small status-note">Key emailed</span>';
+    if (emailOn && o.status === 'paid' && o.emailError) {
+      const label = o.emailSentAt ? 'Resend failed' : 'Email failed';
+      emailNote += `<br><span class="muted small status-note" title="${esc(o.emailError)}">${label}</span>`;
+    }
     return `<tr>
       <td>${esc(fmtDateTime(o.createdAt))}</td>
       <td>${esc(o.customerEmail)}${o.customerName ? `<br><span class="muted small">${esc(o.customerName)}</span>` : ''}${o.notes ? `<br><span class="muted small">${esc(o.notes)}</span>` : ''}</td>
       <td class="num">${esc(o.seats)}</td>
       <td class="num">${esc(money(o.amountCents, o.currency))}</td>
       <td>${esc(fmtDate(o.expiresAt))}</td>
-      <td>${badge(o.status)}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small status-note">via Polar</span>' : ''}${o.emailSentAt ? '<br><span class="muted small status-note">Key emailed</span>' : (emailOn && o.status === 'paid' && o.emailError ? '<br><span class="muted small status-note">Email failed</span>' : '')}</td>
+      <td>${badge(o.status)}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small status-note">via Polar</span>' : ''}${emailNote}</td>
       <td class="key-cell">${keyCell(o.licence)}</td>
       <td class="actions-cell"><div class="cell-actions">${actions}</div></td>
     </tr>`;
@@ -251,7 +257,7 @@ document.addEventListener('click', (event) => {
   } else if (action === 'checkout-order') {
     run(async () => { await api(`orders/${enc}/checkout`, { method: 'POST', body: {} }); }, 'Payment link created. Copy it and send it to the customer.');
   } else if (action === 'email-order') {
-    run(async () => { await api(`orders/${enc}/email`, { method: 'POST', body: {} }); }, 'Licence key emailed to the customer.');
+    run(async () => api(`orders/${enc}/email`, { method: 'POST', body: {} }), (res) => (res?.sent ? 'Licence key emailed to the customer.' : 'No email was sent.'));
   } else if (action === 'cancel-order') {
     if (!confirm('Cancel this pending order?')) return;
     run(async () => { await api(`orders/${enc}/cancel`, { method: 'POST', body: {} }); }, 'Order cancelled.');

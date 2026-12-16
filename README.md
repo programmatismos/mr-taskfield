@@ -67,8 +67,10 @@ merchant of record: it collects the money, makes invoices and handles sales tax.
 When a customer pays, Polar calls a webhook on your server. The server checks
 the signature, marks the order paid and issues the licence key in the Licences
 tab. A full refund in Polar marks the order refunded and revokes the key. A
-partial refund leaves the key active. Orders made by other Polar checkouts that
-do not come from the portal are also recorded and get a key with one seat.
+partial refund leaves the key active. Paid orders for the same product from other
+Polar checkouts that do not come from the portal are also recorded and get a key
+with one seat. Paid orders for other products are ignored. A cancelled order paid
+through an old link becomes paid again, so refund it in Polar to undo it.
 
 To set it up:
 
@@ -99,7 +101,7 @@ Without these vars, no email is sent and you copy the key as below. A paid
 order has an **Email key** or **Resend key** button, so you can send the key
 again by hand. If an email fails, the order shows `Email failed` and you can
 use the button to try again. Resend needs a verified domain for the `MAIL_FROM`
-address.
+address, unless you test with `onboarding@resend.dev` (see below).
 
 In the admin portal, add an order and click **Polar payment link**. Copy the
 link and send it to the customer. The link expires after 24 hours; click **New
@@ -157,8 +159,14 @@ Without `ADMIN_PATH` and `ADMIN_PASSWORD` the webhook route does not exist.
    `refunded` and the key must be revoked. A partial refund must leave the key
    active.
 
-To test licence emails too, also set `RESEND_API_KEY` and `MAIL_FROM`. A Resend
-test key sends only to your own account email.
+### Test licence emails
+
+To test real licence emails in the sandbox, use a Resend API key from an
+account with no verified domain. Set `MAIL_FROM="onboarding@resend.dev"` and
+put the email address of your Resend account on the order. Such a key sends
+only to that address; it rejects other addresses with a `403`. After payment,
+the order must show `Key emailed`, and the email must hold the same key as the
+Licences tab. If the email fails, the order shows `Email failed`.
 
 If the Polar delivery log shows `403`, the secret does not match
 `POLAR_WEBHOOK_SECRET`, or your computer clock is more than 5 minutes off.

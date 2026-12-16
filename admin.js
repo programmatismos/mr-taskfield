@@ -14,7 +14,7 @@
  * With Polar set (POLAR_ACCESS_TOKEN, POLAR_PRODUCT_ID, POLAR_WEBHOOK_SECRET), a
  * pending order gets a hosted checkout link. Polar's signed webhooks then mark
  * the order paid and issue its licence key, or refund and revoke it.
- * With Resend set (RESEND_API_KEY, MAIL_FROM), a paid order also emails the Key
+ * With Resend set (RESEND_API_KEY, MAIL_FROM), a paid order also emails the key
  * to the customer once. The portal can send it again by hand.
  */
 import fs from 'node:fs/promises';
@@ -137,7 +137,9 @@ CREATE TABLE IF NOT EXISTS admin_orders (
   paid_at TEXT,
   refunded_at TEXT,
   email_sent_at TEXT,
-  email_error TEXT
+  email_error TEXT,
+  email_claim_at TEXT,
+  email_claim_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS admin_licences (
@@ -171,9 +173,15 @@ CREATE TABLE IF NOT EXISTS payment_events (
     ['checkout_url', 'TEXT'],
     ['email_sent_at', 'TEXT'],
     ['email_error', 'TEXT'],
+    ['email_claim_at', 'TEXT'],
+    ['email_claim_key', 'TEXT'],
   ]) {
     if (!orderColumns.includes(column)) db.exec(`ALTER TABLE admin_orders ADD COLUMN ${column} ${decl}`);
   }
+
+  // A send claim left by an earlier run is no longer in flight. Keep its claim
+  // key so the next try reuses the same Resend idempotency key.
+  db.prepare('UPDATE admin_orders SET email_claim_at = NULL WHERE email_claim_at IS NOT NULL').run();
 
   // account.js adds this column on first account use; the overview reads it directly.
   const userColumns = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
@@ -424,10 +432,17 @@ CREATE TABLE IF NOT EXISTS payment_events (
       throw new HttpError(502, `Polar did not create the checkout (${response.status})${detail ? `: ${detail}` : ''}`);
     }
     const stamp = now();
-    db.prepare("UPDATE admin_orders SET provider = 'polar', checkout_id = ?, checkout_url = ?, updated_at = ? WHERE id = ?")
+    const info = db.prepare("UPDATE admin_orders SET provider = 'polar', checkout_id = ?, checkout_url = ?, updated_at = ? WHERE id = ? AND status = 'pending'")
       .run(String(data.id ?? ''), data.url, stamp, id);
+    if (!info.changes) {
+      const latest = getOrder(id);
+      throw new HttpError(409, `This order is now ${latest.status}; the new payment link was not saved.`);
+    }
     return { checkoutUrl: data.url, checkoutId: String(data.id ?? '') };
   }
+
+  const polarProductOf = (data) => String(data?.product_id ?? data?.product?.id ?? '').trim();
+  const orderIsOurProduct = (data) => Boolean(polar?.productId) && polarProductOf(data) === String(polar.productId);
 
   function findOrderForProvider(data) {
     const meta = data && typeof data.metadata === 'object' && data.metadata ? data.metadata : {};
@@ -464,7 +479,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
     db.prepare(`INSERT INTO admin_orders
       (id, customer_email, customer_name, seats, amount_cents, currency, expires_at, notes, status, provider, provider_order_id, checkout_id, created_at, updated_at, paid_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-      id, email, name, seats, amountCents, currency, expiresAt, 'Paid via Polar', 'paid',
+      id, email, name, seats, amountCents, currency, expiresAt, null, 'paid',
       'polar', data?.id ? String(data.id) : null, data?.checkout_id ? String(data.checkout_id) : null,
       stamp, stamp, stamp,
     );
@@ -477,6 +492,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
   function applyProviderPaid(data) {
     let order = findOrderForProvider(data);
     if (!order) {
+      // A payment for another product in the same Polar organization is not ours.
+      if (!orderIsOurProduct(data)) {
+        console.warn(`[payments] Polar order ${data?.id ?? '?'} is not for product ${polar?.productId || '(not set)'}; no licence was issued`);
+        return null;
+      }
       const created = orderFromProvider(data);
       if (!created) {
         console.warn(`[payments] Polar order ${data?.id ?? '?'} has no valid customer email; no licence was issued`);
@@ -484,6 +504,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
       return created;
     }
     order = db.prepare('SELECT * FROM admin_orders WHERE id = ?').get(order.id);
+    const productId = polarProductOf(data);
+    if (productId && !orderIsOurProduct(data)) {
+      console.warn(`[payments] Polar order ${data?.id ?? '?'} is for product ${productId}, not ours. Order ${order.id} was not changed.`);
+      return null;
+    }
     const providerOrderId = data?.id ? String(data.id) : null;
     const checkoutId = data?.checkout_id ? String(data.checkout_id) : null;
     if (order.status === 'paid') {
@@ -493,6 +518,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
       return null;
     }
     if (order.status === 'refunded') return null;
+    // A cancelled order paid through an old link is reopened: the customer paid,
+    // so the key is issued. Refund it in Polar to undo the payment and the key.
+    if (order.status === 'cancelled') {
+      console.log(`[payments] Cancelled order ${order.id} was paid in Polar; reopened it and issued a licence. Refund in Polar to undo.`);
+    }
     const licence = insertLicence({
       customer_email: order.customer_email,
       seats: order.seats,
@@ -604,6 +634,12 @@ CREATE TABLE IF NOT EXISTS payment_events (
       if (emailOrderId) queueLicenceEmail(emailOrderId);
       return true;
     } catch (err) {
+      if (err instanceof HttpError) {
+        // For example a body over the size limit. Not a server fault, so do not log it as one.
+        if (!res.headersSent) res.writeHead(err.status, { 'content-type': 'text/plain; charset=utf-8' }).end(err.message || 'Bad request');
+        else res.end();
+        return true;
+      }
       console.error('[payments] Polar webhook failed:', err);
       if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('Webhook failed');
       else res.end();
@@ -614,7 +650,8 @@ CREATE TABLE IF NOT EXISTS payment_events (
   /* ---------- licence emails ---------- */
 
   const emailOn = () => Boolean(email?.apiKey && email?.from);
-  const emailInFlight = new Set();
+  // A claim older than this belongs to a send that stopped. Startup clears claims.
+  const EMAIL_CLAIM_MS = 2 * 60 * 1000;
 
   function licenceEmailText(order, licence, key) {
     const hello = order.customer_name ? `Hello ${order.customer_name},` : 'Hello,';
@@ -635,52 +672,103 @@ CREATE TABLE IF NOT EXISTS payment_events (
     ].join('\n');
   }
 
-  async function sendLicenceEmail(orderId, { manual = false } = {}) {
-    const order = getOrder(orderId);
-    if (!emailOn()) throw new HttpError(400, 'Licence email is off. Set RESEND_API_KEY and MAIL_FROM.');
-    if (order.status !== 'paid') throw new HttpError(400, `This order is ${order.status}; only a paid order can have its key emailed`);
-    const licence = order.licence_id ? db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(order.licence_id) : null;
-    if (!licence || licence.revoked_at) throw new HttpError(400, 'This order has no active licence to email');
-    if (!manual && order.email_sent_at) return { sent: false };
-    if (emailInFlight.has(orderId)) return { sent: false };
-    emailInFlight.add(orderId);
-    const fail = (message) => {
-      db.prepare('UPDATE admin_orders SET email_error = ?, updated_at = ? WHERE id = ?').run(message.slice(0, 300), now(), orderId);
-      throw new HttpError(502, message);
-    };
-    try {
-      let response;
-      try {
-        response = await fetch(`${email.apiBase}/emails`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${email.apiKey}`,
-            'content-type': 'application/json',
-            accept: 'application/json',
-          },
-          body: JSON.stringify({
-            from: email.from,
-            to: [order.customer_email],
-            subject: 'Your Mr. TaskField licence key',
-            text: licenceEmailText(order, licence, keyForLicence(licence)),
-          }),
-          signal: AbortSignal.timeout(20_000),
-        });
-      } catch (err) {
-        fail(`Could not reach Resend: ${err.message}`);
-      }
-      let data = {};
-      try { data = await response.json(); } catch { /* not JSON */ }
-      if (!response.ok) {
-        const detail = typeof data?.message === 'string' ? data.message : (typeof data?.error === 'string' ? data.error : '');
-        fail(`Resend did not send the email (${response.status})${detail ? `: ${detail}` : ''}`);
-      }
-      const stamp = now();
-      db.prepare('UPDATE admin_orders SET email_sent_at = ?, email_error = NULL, updated_at = ? WHERE id = ?').run(stamp, stamp, orderId);
-      return { sent: true, emailSentAt: stamp };
-    } finally {
-      emailInFlight.delete(orderId);
+  // The licence if the order is paid and its key can still be used, else null.
+  function activeLicenceFor(order) {
+    if (order.status !== 'paid' || !order.licence_id) return null;
+    const licence = db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(order.licence_id);
+    if (!licence || licence.revoked_at) return null;
+    if (licence.expires_at && licence.expires_at <= now()) return null;
+    return licence;
+  }
+
+  // Claim the send in the database before calling Resend. The claim key is also
+  // the Resend idempotency key, so a retry of an unfinished attempt cannot email
+  // the same order twice. Returns null when another send holds the claim, or
+  // when a first send was already made.
+  function claimLicenceEmail(order, manual) {
+    const stamp = now();
+    const cutoff = new Date(Date.now() - EMAIL_CLAIM_MS).toISOString();
+    const claimKey = order.email_claim_key || `licence-key/${order.id}/${randomUUID()}`;
+    const info = db.prepare(`UPDATE admin_orders
+      SET email_claim_at = ?, email_claim_key = ?, email_error = NULL, updated_at = ?
+      WHERE id = ? AND status = 'paid'
+        AND (email_claim_at IS NULL OR email_claim_at <= ?)${manual ? '' : ' AND email_sent_at IS NULL'}`)
+      .run(stamp, claimKey, stamp, order.id, cutoff);
+    return info.changes ? claimKey : null;
+  }
+
+  // Drop the claim. keepKey stays true when the result is unknown (the request
+  // may have reached Resend), so the next try sends the same idempotency key.
+  function releaseLicenceEmail(orderId, message, { keepKey = false } = {}) {
+    const stamp = now();
+    const error = message ? message.slice(0, 300) : null;
+    if (keepKey) {
+      db.prepare('UPDATE admin_orders SET email_claim_at = NULL, email_error = ?, updated_at = ? WHERE id = ?')
+        .run(error, stamp, orderId);
+    } else {
+      db.prepare('UPDATE admin_orders SET email_claim_at = NULL, email_claim_key = NULL, email_error = ?, updated_at = ? WHERE id = ?')
+        .run(error, stamp, orderId);
     }
+  }
+
+  async function sendLicenceEmail(orderId, { manual = false } = {}) {
+    if (!emailOn()) throw new HttpError(400, 'Licence email is off. Set RESEND_API_KEY and MAIL_FROM.');
+    const order = getOrder(orderId);
+    if (order.status !== 'paid') throw new HttpError(400, `This order is ${order.status}; only a paid order can have its key emailed`);
+    if (!manual && order.email_sent_at) return { sent: false };
+    const claimKey = claimLicenceEmail(order, manual);
+    if (!claimKey) {
+      if (!manual) return { sent: false };
+      const latest = getOrder(orderId);
+      if (latest.status !== 'paid') throw new HttpError(400, `This order is ${latest.status}; only a paid order can have its key emailed`);
+      throw new HttpError(409, 'A licence email for this order is already being sent. Try again in a minute.');
+    }
+    // Re-check under the claim: the order may have been refunded, the key revoked or expired.
+    const claimed = getOrder(orderId);
+    const licence = activeLicenceFor(claimed);
+    if (!licence) {
+      releaseLicenceEmail(orderId, null);
+      if (!manual) return { sent: false };
+      if (claimed.status !== 'paid') throw new HttpError(400, `This order is ${claimed.status}; only a paid order can have its key emailed`);
+      throw new HttpError(400, 'This order has no active licence to email');
+    }
+    let response;
+    try {
+      response = await fetch(`${email.apiBase}/emails`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${email.apiKey}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'idempotency-key': claimKey,
+        },
+        body: JSON.stringify({
+          from: email.from,
+          to: [claimed.customer_email],
+          subject: 'Your Mr. TaskField licence key',
+          text: licenceEmailText(claimed, licence, keyForLicence(licence)),
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (err) {
+      // The request may have reached Resend. Keep the claim key for the retry.
+      const message = `Could not reach Resend: ${err.message}`;
+      releaseLicenceEmail(orderId, message, { keepKey: true });
+      throw new HttpError(502, message);
+    }
+    let data = {};
+    try { data = await response.json(); } catch { /* not JSON */ }
+    if (!response.ok) {
+      const detail = typeof data?.message === 'string' ? data.message : (typeof data?.error === 'string' ? data.error : '');
+      const message = `Resend did not send the email (${response.status})${detail ? `: ${detail}` : ''}`;
+      // Resend answered with an error, so no email went out. The next try gets a new key.
+      releaseLicenceEmail(orderId, message);
+      throw new HttpError(502, message);
+    }
+    const stamp = now();
+    db.prepare(`UPDATE admin_orders SET email_sent_at = ?, email_claim_at = NULL, email_claim_key = NULL,
+      email_error = NULL, updated_at = ? WHERE id = ?`).run(stamp, stamp, orderId);
+    return { sent: true, emailSentAt: stamp };
   }
 
   // Background send after a Polar payment. A failure stays on the order for the portal.
