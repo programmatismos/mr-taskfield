@@ -36,12 +36,15 @@ your private key.
    npm run desktop:latest-json -- "What changed in this version"
    ```
 
-   It writes `release/latest.json`.
+   It writes `release/latest.json`. It also copies the installer and `.sig`
+   without spaces in their names (`Mr.TaskField_...`), because GitHub changes
+   spaces to dots in file names it uploads.
 4. Publish. The script prints the exact command:
 
    ```bash
-   gh release create v0.0.2 "src-tauri/target/release/bundle/nsis/Mr. TaskField_0.0.2_x64-setup.exe" \
-     release/latest.json --title "v0.0.2" --notes "What changed"
+   gh release create v0.0.2 "release/Mr.TaskField_0.0.2_x64-setup.exe" \
+     "release/Mr.TaskField_0.0.2_x64-setup.exe.sig" release/latest.json \
+     --title "v0.0.2" --notes "What changed"
    ```
 
    Upload all three files: the installer, the `.sig`, and `latest.json`.

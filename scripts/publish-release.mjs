@@ -33,6 +33,14 @@ if (!repo || repo.includes('OWNER')) {
 
 const outDir = path.join(ROOT, 'release');
 fs.mkdirSync(outDir, { recursive: true });
+
+// GitHub turns spaces in uploaded asset names into dots, so upload copies
+// without spaces and point the feed at those exact names.
+const assetName = setup.replace(/\s+/g, '');
+const assetPath = path.join(outDir, assetName);
+const assetSigPath = path.join(outDir, `${assetName}.sig`);
+fs.copyFileSync(path.join(bundleDir, setup), assetPath);
+fs.copyFileSync(path.join(bundleDir, sigFile), assetSigPath);
 const latest = {
   version,
   notes,
@@ -40,13 +48,13 @@ const latest = {
   platforms: {
     'windows-x86_64': {
       signature: fs.readFileSync(path.join(bundleDir, sigFile), 'utf8').trim(),
-      url: `https://github.com/${repo}/releases/download/v${version}/${encodeURIComponent(setup)}`,
+      url: `https://github.com/${repo}/releases/download/v${version}/${encodeURIComponent(assetName)}`,
     },
   },
 };
 fs.writeFileSync(path.join(outDir, 'latest.json'), `${JSON.stringify(latest, null, 2)}\n`);
 
-console.log(`release/latest.json  version ${version}  (${setup})`);
+console.log(`release/latest.json  version ${version}  (${assetName})`);
 console.log('\nPublish it as a GitHub release tagged v' + version + ':');
-console.log(`  gh release create v${version} "${path.join(bundleDir, setup)}" release/latest.json \\`);
+console.log(`  gh release create v${version} "${assetPath}" "${assetSigPath}" release/latest.json \\`);
 console.log(`    --title "v${version}" --notes "${notes.replace(/"/g, '\\"')}"`);
