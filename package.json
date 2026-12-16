@@ -11,6 +11,7 @@
     "desktop:dev": "node scripts/desktop-prep.mjs && tauri dev",
     "desktop:build": "node scripts/desktop-prep.mjs && tauri build",
     "desktop:release": "node scripts/desktop-prep.mjs && tauri build --config src-tauri/tauri.updater.conf.json",
+    "desktop:release-signed": "node scripts/desktop-prep.mjs && tauri build --config src-tauri/tauri.updater.conf.json --config src-tauri/tauri.signing.conf.json",
     "desktop:latest-json": "node scripts/publish-release.mjs"
   },
   "devDependencies": {

@@ -29,6 +29,8 @@ your private key.
 
    This writes `src-tauri/target/release/bundle/nsis/Mr. TaskField_<version>_x64-setup.exe`
    and a `.sig` file next to it. The `.sig` is the proof that you made the installer.
+   For a Windows-signed installer, use `npm run desktop:release-signed` instead
+   (see "Windows code signing" below).
 3. Make the feed file. The script refuses to run without the installer and the
    signature:
 
@@ -48,6 +50,68 @@ your private key.
    ```
 
    Upload all three files: the installer, the `.sig`, and `latest.json`.
+
+## Windows code signing (SmartScreen)
+
+Each release carries two different signatures:
+
+- The Tauri updater signature (`.sig`, made with the key in
+  `%USERPROFILE%\.tauri\mr-taskfield.key`) lets the app accept an update. It does
+  nothing for SmartScreen.
+- A Windows code signature names the publisher in the SmartScreen prompt and lets
+  publisher reputation build across releases.
+
+Signing does not remove the SmartScreen warning at once. Since 2024 no certificate
+kind, EV included, gives an instant bypass. A new signed installer can still warn
+until its publisher and file hash build reputation. Sign every release with the
+same identity so the reputation carries over.
+
+This setup uses Microsoft Azure Artifact Signing (it was called Trusted Signing).
+
+### One-time setup (by hand)
+
+1. Get an Azure subscription and an Artifact Signing account with a certificate
+   profile. Identity validation is part of this. Check who can join: individual
+   developers in the USA and Canada; organizations in the USA, Canada, the EU and
+   the UK.
+2. Give your sign-in the "Artifact Signing Certificate Profile Signer" role.
+3. Let the signing tool sign in to Azure. Pick one:
+   - Make an app registration (a login for programs) and set `AZURE_TENANT_ID`,
+     `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`.
+   - Or install the Azure CLI (`winget install Microsoft.AzureCLI`) and run
+     `az login`.
+4. Install the Artifact Signing Client Tools:
+   `winget install -e --id Microsoft.Azure.ArtifactSigningClientTools`.
+   SignTool is already in the Windows SDK on this machine.
+5. Set three values: `MTF_SIGN_ENDPOINT` (for example
+   `https://eus.codesigning.azure.net`), `MTF_SIGN_ACCOUNT`, and
+   `MTF_SIGN_PROFILE` (the certificate profile name).
+
+The Basic plan costs about $9.99 a month for 5,000 signatures.
+
+If Azure Artifact Signing is not open to you, get an OV code signing certificate
+from a CA (for example SSL.com, Certum, DigiCert or Sectigo). The private key must
+live on a hardware token or in the CA's cloud signing service. Do not pay more for
+EV: it no longer skips SmartScreen. Then we change the signing command to match
+that CA's tool.
+
+### Build a signed release
+
+Use the same Tauri signing key as before, plus the three `MTF_SIGN_*` values:
+
+```bash
+export TAURI_SIGNING_PRIVATE_KEY="$USERPROFILE/.tauri/mr-taskfield.key"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+export MTF_SIGN_ENDPOINT="https://eus.codesigning.azure.net"
+export MTF_SIGN_ACCOUNT="your-account"
+export MTF_SIGN_PROFILE="your-profile"
+npm run desktop:release-signed
+```
+
+`desktop:release-signed` adds `src-tauri/tauri.signing.conf.json`. That file sets
+`bundle.windows.signCommand`, so Tauri runs `scripts/sign-windows.ps1` on the app,
+the uninstaller and the installer. `desktop:release` still makes an unsigned
+installer.
 
 ## How the update reaches a person
 
