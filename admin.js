@@ -14,6 +14,8 @@
  * With Polar set (POLAR_ACCESS_TOKEN, POLAR_PRODUCT_ID, POLAR_WEBHOOK_SECRET), a
  * pending order gets a hosted checkout link. Polar's signed webhooks then mark
  * the order paid and issue its licence key, or refund and revoke it.
+ * With Resend set (RESEND_API_KEY, MAIL_FROM), a paid order also emails the Key
+ * to the customer once. The portal can send it again by hand.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -96,7 +98,7 @@ function parseText(value, max) {
   return text ? text.slice(0, max) : null;
 }
 
-export function setupAdmin({ basePath, password, readBody, readRawBody, send, callerIp, polar = null }) {
+export function setupAdmin({ basePath, password, readBody, readRawBody, send, callerIp, polar = null, email = null }) {
   const cleanPath = String(basePath ?? '').trim().replace(/\/+$/, '');
   if (!/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(cleanPath)
     || cleanPath.length < 8
@@ -133,7 +135,9 @@ CREATE TABLE IF NOT EXISTS admin_orders (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   paid_at TEXT,
-  refunded_at TEXT
+  refunded_at TEXT,
+  email_sent_at TEXT,
+  email_error TEXT
 );
 
 CREATE TABLE IF NOT EXISTS admin_licences (
@@ -165,6 +169,8 @@ CREATE TABLE IF NOT EXISTS payment_events (
     ['provider_order_id', 'TEXT'],
     ['checkout_id', 'TEXT'],
     ['checkout_url', 'TEXT'],
+    ['email_sent_at', 'TEXT'],
+    ['email_error', 'TEXT'],
   ]) {
     if (!orderColumns.includes(column)) db.exec(`ALTER TABLE admin_orders ADD COLUMN ${column} ${decl}`);
   }
@@ -303,6 +309,8 @@ CREATE TABLE IF NOT EXISTS payment_events (
       updatedAt: o.updated_at,
       paidAt: o.paid_at,
       refundedAt: o.refunded_at,
+      emailSentAt: o.email_sent_at ?? null,
+      emailError: o.email_error ?? null,
       licence: licence ?? null,
     };
   }
@@ -465,13 +473,15 @@ CREATE TABLE IF NOT EXISTS payment_events (
     return id;
   }
 
+  // Returns the order id when this call issued a new licence, so its key is emailed once.
   function applyProviderPaid(data) {
     let order = findOrderForProvider(data);
     if (!order) {
-      if (!orderFromProvider(data)) {
+      const created = orderFromProvider(data);
+      if (!created) {
         console.warn(`[payments] Polar order ${data?.id ?? '?'} has no valid customer email; no licence was issued`);
       }
-      return;
+      return created;
     }
     order = db.prepare('SELECT * FROM admin_orders WHERE id = ?').get(order.id);
     const providerOrderId = data?.id ? String(data.id) : null;
@@ -480,9 +490,9 @@ CREATE TABLE IF NOT EXISTS payment_events (
       db.prepare(`UPDATE admin_orders SET provider = 'polar',
         provider_order_id = COALESCE(?, provider_order_id), checkout_id = COALESCE(?, checkout_id), updated_at = ? WHERE id = ?`)
         .run(providerOrderId, checkoutId, now(), order.id);
-      return;
+      return null;
     }
-    if (order.status === 'refunded') return;
+    if (order.status === 'refunded') return null;
     const licence = insertLicence({
       customer_email: order.customer_email,
       seats: order.seats,
@@ -493,6 +503,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
     db.prepare(`UPDATE admin_orders SET status = 'paid', licence_id = ?, provider = 'polar',
       provider_order_id = ?, checkout_id = COALESCE(?, checkout_id), paid_at = ?, updated_at = ? WHERE id = ?`)
       .run(licence.id, providerOrderId, checkoutId, stamp, stamp, order.id);
+    return order.id;
   }
 
   function applyProviderRefunded(data) {
@@ -575,17 +586,22 @@ CREATE TABLE IF NOT EXISTS payment_events (
       }
       const type = String(event?.type ?? '');
       const eventId = String(req.headers['webhook-id'] || '');
+      let emailOrderId = null;
       if (type === 'order.paid' || type === 'order.refunded') {
-        tx(() => {
-          if (db.prepare('SELECT 1 AS seen FROM payment_events WHERE id = ?').get(eventId)) return;
+        emailOrderId = tx(() => {
+          if (db.prepare('SELECT 1 AS seen FROM payment_events WHERE id = ?').get(eventId)) return null;
           const data = event.data ?? {};
-          if (type === 'order.paid') applyProviderPaid(data);
+          let paidOrderId = null;
+          if (type === 'order.paid') paidOrderId = applyProviderPaid(data);
           else applyProviderRefunded(data);
           db.prepare('INSERT INTO payment_events (id, provider, type, received_at) VALUES (?,?,?,?)')
             .run(eventId, 'polar', type, now());
+          return paidOrderId;
         });
       }
       res.writeHead(202).end();
+      // Send the key after the reply so Polar is never kept waiting.
+      if (emailOrderId) queueLicenceEmail(emailOrderId);
       return true;
     } catch (err) {
       console.error('[payments] Polar webhook failed:', err);
@@ -593,6 +609,87 @@ CREATE TABLE IF NOT EXISTS payment_events (
       else res.end();
       return true;
     }
+  }
+
+  /* ---------- licence emails ---------- */
+
+  const emailOn = () => Boolean(email?.apiKey && email?.from);
+  const emailInFlight = new Set();
+
+  function licenceEmailText(order, licence, key) {
+    const hello = order.customer_name ? `Hello ${order.customer_name},` : 'Hello,';
+    return [
+      hello,
+      '',
+      'Thank you for your order. Here is your Mr. TaskField licence key:',
+      '',
+      key,
+      '',
+      `Seats: ${licence.seats}`,
+      `Expires: ${licence.expires_at ? licence.expires_at.slice(0, 10) : 'Never'}`,
+      '',
+      'Open Mr. TaskField and enter the key under Account to turn on the pro plan.',
+      '',
+      'If you need help, contact us and keep this key safe.',
+      '',
+    ].join('\n');
+  }
+
+  async function sendLicenceEmail(orderId, { manual = false } = {}) {
+    const order = getOrder(orderId);
+    if (!emailOn()) throw new HttpError(400, 'Licence email is off. Set RESEND_API_KEY and MAIL_FROM.');
+    if (order.status !== 'paid') throw new HttpError(400, `This order is ${order.status}; only a paid order can have its key emailed`);
+    const licence = order.licence_id ? db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(order.licence_id) : null;
+    if (!licence || licence.revoked_at) throw new HttpError(400, 'This order has no active licence to email');
+    if (!manual && order.email_sent_at) return { sent: false };
+    if (emailInFlight.has(orderId)) return { sent: false };
+    emailInFlight.add(orderId);
+    const fail = (message) => {
+      db.prepare('UPDATE admin_orders SET email_error = ?, updated_at = ? WHERE id = ?').run(message.slice(0, 300), now(), orderId);
+      throw new HttpError(502, message);
+    };
+    try {
+      let response;
+      try {
+        response = await fetch(`${email.apiBase}/emails`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${email.apiKey}`,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify({
+            from: email.from,
+            to: [order.customer_email],
+            subject: 'Your Mr. TaskField licence key',
+            text: licenceEmailText(order, licence, keyForLicence(licence)),
+          }),
+          signal: AbortSignal.timeout(20_000),
+        });
+      } catch (err) {
+        fail(`Could not reach Resend: ${err.message}`);
+      }
+      let data = {};
+      try { data = await response.json(); } catch { /* not JSON */ }
+      if (!response.ok) {
+        const detail = typeof data?.message === 'string' ? data.message : (typeof data?.error === 'string' ? data.error : '');
+        fail(`Resend did not send the email (${response.status})${detail ? `: ${detail}` : ''}`);
+      }
+      const stamp = now();
+      db.prepare('UPDATE admin_orders SET email_sent_at = ?, email_error = NULL, updated_at = ? WHERE id = ?').run(stamp, stamp, orderId);
+      return { sent: true, emailSentAt: stamp };
+    } finally {
+      emailInFlight.delete(orderId);
+    }
+  }
+
+  // Background send after a Polar payment. A failure stays on the order for the portal.
+  function queueLicenceEmail(orderId) {
+    if (!emailOn()) return;
+    sendLicenceEmail(orderId).then(
+      (out) => { if (out.sent) console.log(`[email] Licence key emailed for order ${orderId}`); },
+      (err) => { console.warn(`[email] Licence email failed for order ${orderId}: ${err.message}`); },
+    );
   }
 
   function issueLicence(body) {
@@ -673,6 +770,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
           webhook: polarWebhookOn(),
           sandbox: Boolean(polar?.sandbox),
         },
+        email: emailOn(),
       },
     };
   }
@@ -726,6 +824,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
     if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/checkout$/.exec(rest))) {
       const checkout = await createCheckout(decodeURIComponent(m[1]));
       return send(res, 200, { ok: true, ...checkout });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/email$/.exec(rest))) {
+      const result = await sendLicenceEmail(decodeURIComponent(m[1]), { manual: true });
+      return send(res, 200, { ok: true, ...result });
     }
 
     if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/(pay|refund|cancel)$/.exec(rest))) {

@@ -66,6 +66,7 @@ function loginView() {
 
 function ordersView(data) {
   const polarOn = Boolean(data.payments?.polar?.checkout);
+  const emailOn = Boolean(data.payments?.email);
   const rows = data.orders.map((o) => {
     let actions = '<span class="muted">—</span>';
     if (o.status === 'pending') {
@@ -79,6 +80,9 @@ function ordersView(data) {
       actions = o.provider === 'polar'
         ? '<span class="muted small">Refund in Polar; the key revokes by itself</span>'
         : `<button type="button" class="danger small" data-action="refund-order" data-id="${esc(o.id)}">Refund &amp; revoke</button>`;
+      if (emailOn && o.licence && o.licence.status === 'active') {
+        actions += `<button type="button" class="small" data-action="email-order" data-id="${esc(o.id)}">${o.emailSentAt ? 'Resend key' : 'Email key'}</button>`;
+      }
     }
     return `<tr>
       <td>${esc(fmtDateTime(o.createdAt))}</td>
@@ -86,7 +90,7 @@ function ordersView(data) {
       <td class="num">${esc(o.seats)}</td>
       <td class="num">${esc(money(o.amountCents, o.currency))}</td>
       <td>${esc(fmtDate(o.expiresAt))}</td>
-      <td>${badge(o.status)}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small">via Polar</span>' : ''}</td>
+      <td>${badge(o.status)}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small">via Polar</span>' : ''}${o.emailSentAt ? '<br><span class="muted small">Key emailed</span>' : (emailOn && o.status === 'paid' && o.emailError ? '<br><span class="muted small">Email failed</span>' : '')}</td>
       <td class="key-cell">${keyCell(o.licence)}</td>
       <td class="actions-cell">${actions}</td>
     </tr>`;
@@ -94,7 +98,7 @@ function ordersView(data) {
 
   return `<form class="card grid-form" data-form="new-order">
       <h2>New order</h2>
-      ${polarOn ? '<p class="wide muted small">Add the order, then use "Polar payment link" to create a checkout link for the customer. Payment marks the order paid and issues the key by itself.</p>' : ''}
+      ${polarOn ? `<p class="wide muted small">Add the order, then use "Polar payment link" to create a checkout link for the customer. Payment marks the order paid and issues the key by itself${emailOn ? ' and emails it to the customer' : ''}.</p>` : ''}
       <label>Customer email <input name="customerEmail" type="email" required></label>
       <label>Seats <input name="seats" type="number" min="1" max="100" value="1" required></label>
       <label>Amount <input name="amount" type="number" min="0" step="0.01" value="0" required></label>
@@ -246,6 +250,8 @@ document.addEventListener('click', (event) => {
     run(async () => { await api(`orders/${enc}/pay`, { method: 'POST', body: {} }); }, 'Order marked paid. Licence key issued.');
   } else if (action === 'checkout-order') {
     run(async () => { await api(`orders/${enc}/checkout`, { method: 'POST', body: {} }); }, 'Payment link created. Copy it and send it to the customer.');
+  } else if (action === 'email-order') {
+    run(async () => { await api(`orders/${enc}/email`, { method: 'POST', body: {} }); }, 'Licence key emailed to the customer.');
   } else if (action === 'cancel-order') {
     if (!confirm('Cancel this pending order?')) return;
     run(async () => { await api(`orders/${enc}/cancel`, { method: 'POST', body: {} }); }, 'Order cancelled.');

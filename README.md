@@ -87,8 +87,19 @@ export POLAR_PRODUCT_ID="your-product-id"
 export POLAR_WEBHOOK_SECRET="whsec_..."
 # export POLAR_SERVER="sandbox"            # use the Polar sandbox
 export POLAR_SUCCESS_URL="https://..."     # optional page after payment
+# optional: email the licence key with Resend
+export RESEND_API_KEY="re_..."
+export MAIL_FROM="Mr. TaskField <licences@your-domain>"
 npm start
 ```
+
+With `RESEND_API_KEY` and `MAIL_FROM` set, payment sends the licence key to the
+customer once in a plain-text email through [Resend](https://resend.com).
+Without these vars, no email is sent and you copy the key as below. A paid
+order has an **Email key** or **Resend key** button, so you can send the key
+again by hand. If an email fails, the order shows `Email failed` and you can
+use the button to try again. Resend needs a verified domain for the `MAIL_FROM`
+address.
 
 In the admin portal, add an order and click **Polar payment link**. Copy the
 link and send it to the customer. The link expires after 24 hours; click **New
@@ -97,6 +108,60 @@ note, copy the key from the Licences tab and send it to the customer. Refund
 Polar orders in the Polar dashboard. The portal does not refund them, so the
 money and the key stay in step. The webhook URL must be public over HTTPS; a
 server that only listens on `127.0.0.1` needs a tunnel or a public host.
+
+### Test in the sandbox
+
+Use the Polar sandbox at <https://sandbox.polar.sh/start>. It has its own
+account, organization, token and product. No real money moves.
+
+1. Create a product and an organization access token in the sandbox dashboard.
+   Copy the product ID.
+2. Set the env vars and start the server:
+
+```bash
+export LICENSE_SECRET="test-license-secret"
+export ADMIN_PATH="/mtf-admin-test-9f3k"
+export ADMIN_PASSWORD="test-admin-password-123"
+export POLAR_SERVER="sandbox"
+export POLAR_ACCESS_TOKEN="polar_oat_..."
+export POLAR_PRODUCT_ID="prod_..."
+export POLAR_WEBHOOK_SECRET="whsec_..."   # from step 3
+MSYS2_ENV_CONV_EXCL='*' npm start
+```
+
+`POLAR_SERVER=sandbox` sends API calls to the sandbox, not to production.
+Without `ADMIN_PATH` and `ADMIN_PASSWORD` the webhook route does not exist.
+`MSYS2_ENV_CONV_EXCL='*'` stops Git Bash on Windows from changing the
+`ADMIN_PATH` value. The log must show `[admin] Admin portal is on` and
+`[payments] Polar is on (sandbox)`.
+
+3. Pick a webhook relay. Polar needs a public HTTPS URL for
+   `/api/payments/polar/webhook`:
+   - Tunnel: run `cloudflared tunnel --url http://127.0.0.1:4178` and copy the
+     HTTPS address it prints. In the sandbox dashboard, add a webhook endpoint
+     at `https://<address>/api/payments/polar/webhook`, format Raw, events
+     `order.paid` and `order.refunded`. Copy its signing secret into
+     `POLAR_WEBHOOK_SECRET` and restart the server. A new quick tunnel gets a
+     new address, so update the endpoint URL.
+   - Polar CLI, no tunnel: run `polar auth login --sandbox`, then
+     `polar webhook listen http://localhost:4178/api/payments/polar/webhook`.
+     Copy the `Secret` it prints into `POLAR_WEBHOOK_SECRET`, restart the
+     server and keep the terminal open.
+4. Open `http://127.0.0.1:4178/mtf-admin-test-9f3k/`, sign in, and add a
+   pending order with an amount above zero. Click **Polar payment link** and
+   copy the link.
+5. Open the link and pay with card `4242 4242 4242 4242`, any future date and
+   any CVC. The order must show `paid` with a `via Polar` note and a licence
+   key. The key must be active in the Licences tab.
+6. In the sandbox dashboard, refund the paid order. The order must show
+   `refunded` and the key must be revoked. A partial refund must leave the key
+   active.
+
+To test licence emails too, also set `RESEND_API_KEY` and `MAIL_FROM`. A Resend
+test key sends only to your own account email.
+
+If the Polar delivery log shows `403`, the secret does not match
+`POLAR_WEBHOOK_SECRET`, or your computer clock is more than 5 minutes off.
 
 ## License
 

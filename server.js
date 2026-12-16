@@ -772,6 +772,24 @@ if (polarTouched) {
   }
 }
 
+/* ---------- Licence key email (optional) ----------
+ * RESEND_API_KEY and MAIL_FROM turn on licence key emails through Resend.
+ * RESEND_API_BASE overrides the API host (for tests).
+ */
+const emailConfig = (() => {
+  const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+  const from = String(process.env.MAIL_FROM || '').trim();
+  const apiBase = String(process.env.RESEND_API_BASE || 'https://api.resend.com').replace(/\/+$/, '');
+  return { apiKey, from, apiBase };
+})();
+if (emailConfig.apiKey || emailConfig.from) {
+  const missing = [];
+  if (!emailConfig.apiKey) missing.push('RESEND_API_KEY');
+  if (!emailConfig.from) missing.push('MAIL_FROM');
+  if (missing.length) console.warn(`[email] Licence emails are off. Missing: ${missing.join(', ')}`);
+  else console.log('[email] Licence key emails are on (Resend)');
+}
+
 // The admin portal exists only when both env vars are set. Without them this
 // module is never loaded and every admin URL behaves like an ordinary app URL.
 let adminPortal = null;
@@ -789,6 +807,7 @@ if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
         send,
         callerIp,
         polar: polarConfig,
+        email: emailConfig,
       });
       console.log('[admin] Admin portal is on');
     } catch (err) {
