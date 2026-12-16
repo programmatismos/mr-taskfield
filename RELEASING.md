@@ -56,7 +56,7 @@ your private key.
 - Yes downloads the installer, checks the signature against the public key,
   installs it, and restarts the app.
 - No, or a failed check, leaves the app as it is. Every step goes to
-  `%APPDATA%\com.mrtaskfield.app\desktop.log`.
+  `%APPDATA%\com.mrtaskfield.taskfield\desktop.log`.
 - The address `.../releases/latest/download/latest.json` always points at the
   newest release, so nobody needs a new build to learn about an update.
 
