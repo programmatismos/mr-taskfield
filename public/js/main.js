@@ -21,6 +21,7 @@ import { openPalette } from './palette.js';
 import { syncNow, sync, syncSummary } from './sync.js';
 import { initTheme, applyTheme } from './theme.js';
 import { initReminders, openRemindersPanel } from './reminders.js';
+import { reissueSignOutText, reissueBanner as reissueBannerHtml, reissueLicenceStatus } from './reissue.js';
 
 const app = document.getElementById('app');
 
@@ -407,23 +408,11 @@ const seatMessage = (seats) => (seats
 
 let lastReissueToast = null;
 
-// Shown on every Settings tab while the store's replacement key is not activated.
-function reissueBanner() {
-  const notice = account.loaded ? account.reissueNotice : null;
-  if (!notice) return '';
-  return `<div class="banner warn" style="margin-bottom:12px">
-            <div class="stack" style="gap:6px">
-              <span><b>Your licence key was replaced.</b> Your old key no longer works. Your devices are still signed in. Activate the new key from the store on the Licence tab to keep Pro.</span>
-              <div><button class="btn btn-sm" data-action="settings-tab" data-tab="license">Activate new key</button></div>
-            </div>
-          </div>`;
-}
-
 function announceReissue() {
   const at = account.reissueNotice?.at ?? null;
   if (!at || at === lastReissueToast) return;
   lastReissueToast = at;
-  toast('Your licence key was replaced. Activate the new key in Settings.');
+  toast('Your licence key was replaced. Activate the new key in Settings.', { important: true });
 }
 
 const deviceNames = (list) => (list || []).map((d) => d.name || 'Browser').join(', ');
@@ -612,7 +601,7 @@ function licensePanel() {
   const licence = account.license;
   const status = !licence
     ? (account.reissueNotice
-      ? '<span class="small warn">Your licence key was replaced. Activate the new key from the store to keep Pro. Your devices stay signed in until you do.</span>'
+      ? reissueLicenceStatus(account.reissueNotice)
       : '<span class="small muted">No licence on this account — the Free plan covers one device.</span>')
     : `<div class="stack" style="gap:6px">
             <div class="spread"><span class="small">Plan</span><span class="small"><b>${esc(licence.plan === 'pro' ? 'Pro' : licence.plan)}</b></span></div>
@@ -943,7 +932,7 @@ function settingsHtml(tab = 'profile') {
           <p class="sub">${esc(appVersionLabel())} — local-first. Everything lives in a SQLite file beside the server; signing in gives those rows an owner and this browser a device.</p>
         </div>
       </header>
-      ${reissueBanner()}
+      ${reissueBannerHtml(account.loaded ? account.reissueNotice : null)}
       ${tabs}
       ${(panels[tab] || panels.profile)()}
     </div>
@@ -2144,7 +2133,7 @@ async function boot() {
   mountTips();
   // Reminders: the badge paints on every render, the check runs on a timer.
   initReminders({ openTask: (id) => navigate(`#/task/${id}`) });
-  if (seatRefusal !== null) toast(seatMessage(seatRefusal));
+  if (seatRefusal !== null) toast(seatMessage(seatRefusal), { important: true });
 }
 
 boot().catch((err) => {

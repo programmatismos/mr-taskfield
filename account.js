@@ -83,11 +83,13 @@ CREATE TABLE IF NOT EXISTS revoked_keys (
 /*
  * A revoked licence keeps why it was revoked. `reissue` marks an admin swap where
  * the replacement key is not activated yet, so the old seats stay enforced until
- * the new key takes effect. Added in place so an existing database needs no migration.
+ * the new key takes effect. `reissue_seats` stores the replacement key's seat count
+ * so the customer can be warned how many devices activation will sign out. Added
+ * in place so an existing database needs no migration.
  */
-if (!db.prepare('PRAGMA table_info(licenses)').all().some((c) => c.name === 'revoked_reason')) {
-  db.exec('ALTER TABLE licenses ADD COLUMN revoked_reason TEXT');
-}
+const licenceColumns = db.prepare('PRAGMA table_info(licenses)').all().map((c) => c.name);
+if (!licenceColumns.includes('revoked_reason')) db.exec('ALTER TABLE licenses ADD COLUMN revoked_reason TEXT');
+if (!licenceColumns.includes('reissue_seats')) db.exec('ALTER TABLE licenses ADD COLUMN reissue_seats INTEGER');
 
 /* ---------- keys ---------- */
 
@@ -205,7 +207,17 @@ function reissueNoticeFor(userId) {
   const last = latestLicense(userId);
   if (!last || last.revoked_reason !== 'reissue') return null;
   if (last.expires_at && last.expires_at <= NOW()) return null;
-  return { at: last.revoked_at, seats: last.seats, expiresAt: last.expires_at };
+  const newSeats = last.reissue_seats ?? last.seats;
+  const liveDevices = db.prepare(`SELECT COUNT(*) AS c FROM devices
+    WHERE user_id = ? AND revoked_at IS NULL`).get(userId).c;
+  return {
+    at: last.revoked_at,
+    seats: last.seats,
+    expiresAt: last.expires_at,
+    newSeats,
+    liveDevices,
+    signedOut: Math.max(0, liveDevices - newSeats),
+  };
 }
 
 const currentLicense = (userId) => db.prepare(`SELECT * FROM licenses WHERE user_id = ? AND revoked_at IS NULL
