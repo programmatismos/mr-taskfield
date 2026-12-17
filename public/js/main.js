@@ -459,7 +459,7 @@ const resetForm = (what) => `
 
 const signInForm = () => `
           <form class="stack" style="gap:8px" data-action="send-link">
-            <span class="small muted">No password. The server writes a one-time sign-in link to <code>data/outbox.log</code> — mail delivery is not wired up yet.</span>
+            <span class="small muted">No password. We will email you a one-time sign-in link.</span>
             <div class="spread" style="gap:8px">
               <input type="email" name="email" required placeholder="you@example.com" aria-label="Email address" style="flex:1">
               <button class="btn btn-primary btn-sm" type="submit">Email me a link</button>

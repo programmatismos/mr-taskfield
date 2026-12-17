@@ -1,16 +1,13 @@
 /*
  * Magic-link sign-in, sessions and the device register.
  *
- * Self-contained on purpose: no vendor, no dependency, no network. The mail
- * provider is the one piece that plugs in here — deliver() writes the link to
- * data/outbox.log and the console until a real sender is wired up.
+ * Auth creates the one-time link and stores its hash. The server sends the
+ * link by email, or writes it to data/outbox.log in local development.
  *
  * Auth owns its own tables. The task rules in db.js are untouched; they only ever
  * see the user id a session resolves to.
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { db, HttpError, tx } from './db.js';
 import { licenceSeatsFor, paidSeatsFor, adoptLocalRows } from './account.js';
 
@@ -51,7 +48,6 @@ const CALLER_WINDOW_MAX = envInt('AUTH_CALLER_MAX', 10, 1);
 // separate keys rather than borrowing the link budget.
 const RESET_ADDRESS_HOURLY_MAX = envInt('AUTH_RESET_HOUR_MAX', 3, 1);
 const RESET_CALLER_MAX = envInt('AUTH_RESET_CALLER_MAX', 5, 1);
-const OUTBOX = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'outbox.log');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
@@ -175,7 +171,7 @@ function tooMany(retryAfter, message = 'Too many sign-in links. Try again shortl
   return err;
 }
 
-/** Creates a one-time link for the address and hands it to the mailer. */
+/** Creates a one-time link for the address. The caller sends or stores it. */
 export function sendMagicLink(email, origin, { ip = null } = {}) {
   if (!validEmail(email)) throw new HttpError(400, 'That does not look like an email address');
   const address = normaliseEmail(email);
@@ -198,15 +194,7 @@ export function sendMagicLink(email, origin, { ip = null } = {}) {
     .run(sha(token), user.id, stamp, new Date(Date.now() + TOKEN_TTL_MS).toISOString());
 
   const link = `${origin}/api/auth/verify?token=${encodeURIComponent(token)}`;
-  deliver(user.email, link);
-  return { link, user };
-}
-
-function deliver(email, link) {
-  try {
-    fs.mkdirSync(path.dirname(OUTBOX), { recursive: true });
-    fs.appendFileSync(OUTBOX, `${now()}  ${email}  ${link}\n`);
-  } catch { /* the console copy is enough to debug */ }
+  return { link, user, idempotencyKey: `sign-in/${user.id}/${sha(token)}` };
 }
 
 /** A short human label for the device list; no fingerprinting beyond this. */

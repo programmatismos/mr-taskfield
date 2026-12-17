@@ -21,6 +21,7 @@ import {
 } from './account.js';
 import { keysSnapshot, addKey, removeKey, setPrimaryKey, setKeyModel, checkKey } from './keys.js';
 import { sendLicenceRecoveryEmail } from './licence-email.js';
+import { sendResendEmail } from './licence-helpers.js';
 import { startExpiryReminders, expiryReminderDays } from './licence-reminders.js';
 import { draftFor } from './ai.js';
 import { exportBackup, importBackup, backupFile } from './backup.js';
@@ -41,6 +42,23 @@ const HOST = '127.0.0.1';
  * client and a spoofed prefix changes nothing.
  */
 const TRUST_PROXY = Math.max(0, Math.floor(Number(process.env.TRUST_PROXY || 0)));
+const OUTBOX = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'outbox.log');
+
+const PUBLIC_URL = (() => {
+  const raw = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && process.env.AUTH_DEV === '1')) {
+      console.warn('[auth] PUBLIC_URL must use https; sign-in links will use the request host');
+      return '';
+    }
+    return url.origin;
+  } catch {
+    console.warn('[auth] PUBLIC_URL is not a valid URL; sign-in links will use the request host');
+    return '';
+  }
+})();
 
 function callerIp(req) {
   const socket = req.socket.remoteAddress || 'unknown';
@@ -63,6 +81,31 @@ function requestIsHttps(req) {
   if (!header) return false;
   const hops = String(header).split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
   return hops[hops.length - 1] === 'https';
+}
+
+function publicOrigin(req) {
+  if (PUBLIC_URL) return PUBLIC_URL;
+  const host = req.headers.host || `${HOST}:${PORT}`;
+  return `${requestIsHttps(req) ? 'https' : 'http'}://${host}`;
+}
+
+const signInEmailText = (link) => [
+  'Hello,',
+  '',
+  'Use this link to sign in to Mr. TaskField:',
+  '',
+  link,
+  '',
+  'The link works once and expires in 15 minutes.',
+  'If you did not ask for it, ignore this email.',
+  '',
+].join('\n');
+
+async function writeDevLink(email, link) {
+  try {
+    await fs.mkdir(path.dirname(OUTBOX), { recursive: true });
+    await fs.appendFile(OUTBOX, `${new Date().toISOString()}  ${email}  ${link}\n`);
+  } catch { /* the response copy is enough to debug */ }
 }
 
 const MIME = {
@@ -143,8 +186,9 @@ function readCookie(req, name) {
   return null;
 }
 
-function appendCookie(res, name, value, maxAgeMs) {
+function appendCookie(req, res, name, value, maxAgeMs) {
   const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
+  if (requestIsHttps(req)) parts.push('Secure');
   if (maxAgeMs !== undefined) parts.push(`Max-Age=${Math.floor(maxAgeMs / 1000)}`);
   const prior = res.getHeader('set-cookie');
   res.setHeader('set-cookie', prior ? [...[].concat(prior), parts.join('; ')] : parts.join('; '));
@@ -267,7 +311,7 @@ function requireAgent(actor) {
 const routes = [
   ['POST', /^\/api\/auth\/magic-link$/, async (req, res) => {
     const body = await readBody(req);
-    const origin = `http://${req.headers.host || HOST}`;
+    const origin = publicOrigin(req);
     let result;
     try {
       result = sendMagicLink(body.email, origin, { ip: callerIp(req) });
@@ -275,8 +319,26 @@ const routes = [
       if (err.retryAfter) res.setHeader('retry-after', String(err.retryAfter));
       throw err instanceof HttpError ? err : new HttpError(400, err.message);
     }
-    // The link is only echoed back in development, so a local run needs no mail.
-    return send(res, 200, { ok: true, ...(process.env.AUTH_DEV === '1' ? { devLink: result.link } : {}) });
+    if (process.env.AUTH_DEV === '1') {
+      await writeDevLink(result.user.email, result.link);
+      return send(res, 200, { ok: true, devLink: result.link });
+    }
+    if (!emailConfig.apiKey || !emailConfig.from) {
+      console.warn('[auth] Sign-in email is off. Set RESEND_API_KEY and MAIL_FROM.');
+      throw new HttpError(503, 'Sign-in email is not set up. Try again later.');
+    }
+    try {
+      await sendResendEmail(emailConfig, {
+        to: result.user.email,
+        subject: 'Sign in to Mr. TaskField',
+        text: signInEmailText(result.link),
+        idempotencyKey: result.idempotencyKey,
+      });
+    } catch (err) {
+      console.warn(`[auth] Sign-in email failed: ${err.message}`);
+      throw new HttpError(502, 'Could not send the sign-in email. Try again shortly.');
+    }
+    return send(res, 200, { ok: true });
   }],
   ['GET', /^\/api\/auth\/verify$/, async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || HOST}`);
@@ -301,8 +363,8 @@ const routes = [
       res.end('<p>That sign-in link has expired or has already been used. Request a new one from Settings.</p>');
       return;
     }
-    appendCookie(res, COOKIE_SESSION, result.token, SESSION_MS);
-    appendCookie(res, COOKIE_DEVICE, result.device.id, DEVICE_MS);
+    appendCookie(req, res, COOKIE_SESSION, result.token, SESSION_MS);
+    appendCookie(req, res, COOKIE_DEVICE, result.device.id, DEVICE_MS);
     res.writeHead(302, { location: '/' });
     res.end();
   }],
@@ -310,7 +372,7 @@ const routes = [
   // is the only thing left to clear.
   ['POST', /^\/api\/auth\/sign-out$/, async (req, res) => {
     endSession(readCookie(req, COOKIE_SESSION));
-    appendCookie(res, COOKIE_SESSION, '', 0);
+    appendCookie(req, res, COOKIE_SESSION, '', 0);
     return send(res, 200, { ok: true });
   }],
   // The sign-in form's escape hatch when every seat is taken and there is no
