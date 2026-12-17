@@ -8,13 +8,17 @@
  * changes. The cursor is remembered for the device that earned it: a new device on
  * the same account starts at 0, never at its predecessor's position.
  */
-import { auth, applyChanges, remapId } from './store.js';
+import { auth, applyChanges, remapId, taskOf, fieldOf } from './store.js';
 
-export const sync = { status: 'idle', cursor: 0, queued: 0, lastSyncedAt: null, error: null, lastRejected: [] };
+export const sync = {
+  status: 'idle', cursor: 0, queued: 0, waiting: [],
+  lastSyncedAt: null, error: null, lastRejected: [], lastConflicts: [],
+};
 
 const cursorKey = (userId) => `fields.sync.cursor.${userId}`;
 const deviceKey = (userId) => `fields.sync.device.${userId}`;
 const outboxKey = (userId) => `fields.sync.outbox.${userId}`;
+const lastSyncedKey = (userId) => `fields.sync.lastSynced.${userId}`;
 
 /*
  * A cursor only means anything for the device that earned it. Signing out, or losing a
@@ -52,13 +56,44 @@ function rememberDevice(userId) {
   } catch { /* private mode */ }
 }
 
+function readLastSynced(userId) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(lastSyncedKey(userId)) || 'null');
+    if (!saved || saved.deviceId !== (auth.device?.id ?? null)) return null;
+    return saved.at || null;
+  } catch { return null; }
+}
+
+function writeLastSynced(userId, at) {
+  try {
+    localStorage.setItem(lastSyncedKey(userId), JSON.stringify({ deviceId: auth.device?.id ?? null, at }));
+  } catch { /* private mode */ }
+}
+
 function readOutbox(userId) {
   try { return JSON.parse(localStorage.getItem(outboxKey(userId)) || '[]'); } catch { return []; }
+}
+
+function rowLabel(entity, id, row = null) {
+  const type = entity === 'field' ? 'field' : 'task';
+  const fallback = entity === 'field' ? fieldOf(id)?.name : taskOf(id)?.title;
+  const name = String(row?.title || row?.name || fallback || '').trim().slice(0, 80);
+  return name ? `${type} “${name}”` : `a ${type}`;
+}
+
+function describeWaiting(rows) {
+  return rows.map((r) => ({
+    entity: r.entity,
+    id: r.id,
+    label: rowLabel(r.entity, r.id, r),
+    deleted: !!r.deleted,
+  }));
 }
 
 function writeOutbox(userId, rows) {
   try { localStorage.setItem(outboxKey(userId), JSON.stringify(rows)); } catch { /* private mode */ }
   sync.queued = rows.length;
+  sync.waiting = describeWaiting(rows);
 }
 
 /**
@@ -82,8 +117,10 @@ async function flushOutbox(userId) {
   const rows = readOutbox(userId);
   if (!rows.length) {
     sync.queued = 0;
+    sync.waiting = [];
     return false;
   }
+  const byKey = new Map(rows.map((r) => [`${r.entity}:${r.id}`, r]));
 
   const res = await fetch('/api/sync/push', {
     method: 'POST',
@@ -103,18 +140,37 @@ async function flushOutbox(userId) {
       changed = true;
     }
   }
+  const conflicts = [];
   for (const c of data.conflicts || []) {
-    done.add(`${c.entity}:${c.id}`);
+    const key = `${c.entity}:${c.id}`;
+    done.add(key);
+    conflicts.push({
+      entity: c.entity,
+      id: c.id,
+      label: rowLabel(c.entity, c.id, byKey.get(key)),
+      winner: c.winner?.name || null,
+      at: new Date().toISOString(),
+    });
     // The server's version wins: adopt it rather than retrying under the new rev.
     if (c.current) {
       if (c.entity === 'field') changed = applyChanges({ fields: [c.current] }) || changed;
       else changed = applyChanges({ tasks: [c.current] }) || changed;
     }
   }
-  for (const r of data.rejected || []) done.add(`${r.entity}:${r.id}`);
+  const rejected = (data.rejected || []).map((r) => {
+    done.add(`${r.entity}:${r.id}`);
+    return {
+      entity: r.entity,
+      id: r.id,
+      label: rowLabel(r.entity, r.id, byKey.get(`${r.entity}:${r.id}`)),
+      reason: r.reason || 'The server did not accept this change.',
+    };
+  });
 
   writeOutbox(userId, rows.filter((r) => !done.has(`${r.entity}:${r.id}`)));
-  sync.lastRejected = (data.rejected || []).map((r) => r.reason);
+  if (conflicts.length) sync.lastConflicts = conflicts;
+  sync.lastRejected = rejected;
+  if (conflicts.length || rejected.length) changed = true;
   return changed;
 }
 
@@ -123,7 +179,9 @@ let running = false;
 
 export async function syncNow() {
   if (!auth.signedIn || !auth.user) {
-    Object.assign(sync, { status: 'local', error: null });
+    Object.assign(sync, {
+      status: 'local', error: null, queued: 0, waiting: [], lastSyncedAt: null, lastRejected: [], lastConflicts: [],
+    });
     return false;
   }
   // One pass at a time: focus and the button must not interleave their pages.
@@ -137,19 +195,25 @@ export async function syncNow() {
 }
 
 async function runSync(userId) {
-
   let cursor = readCursor(userId);
   let changed = false;
-  Object.assign(sync, { status: 'syncing', cursor, error: null });
+  let rest = [];
+  const waiting = readOutbox(userId);
+  Object.assign(sync, {
+    status: 'syncing', cursor, queued: waiting.length, waiting: describeWaiting(waiting),
+    lastSyncedAt: readLastSynced(userId), error: null,
+  });
 
   try {
     changed = (await flushOutbox(userId)) || changed;
-    sync.queued = readOutbox(userId).length;
+    rest = readOutbox(userId);
+    sync.queued = rest.length;
+    sync.waiting = describeWaiting(rest);
 
     for (let page = 0; page < 20; page += 1) {
       const res = await fetch(`/api/sync/pull?cursor=${cursor}&limit=200`);
       if (res.status === 401) {
-        Object.assign(sync, { status: 'local', error: null });
+        Object.assign(sync, { status: 'local', error: null, queued: 0, waiting: [] });
         return changed;
       }
       const payload = await res.json().catch(() => ({}));
@@ -170,22 +234,50 @@ async function runSync(userId) {
 
       if (!payload.hasMore) break;
     }
-    Object.assign(sync, { status: 'synced', cursor, queued: readOutbox(userId).length, lastSyncedAt: new Date().toISOString(), error: null });
+    const stamp = new Date().toISOString();
+    writeLastSynced(userId, stamp);
+    rest = readOutbox(userId);
+    Object.assign(sync, {
+      status: 'synced', cursor, queued: rest.length, waiting: describeWaiting(rest),
+      lastSyncedAt: stamp, error: null,
+    });
   } catch (err) {
-    Object.assign(sync, { status: 'error', cursor, queued: readOutbox(userId).length, error: err.message });
+    rest = readOutbox(userId);
+    Object.assign(sync, {
+      status: 'error', cursor, queued: rest.length, waiting: describeWaiting(rest), error: err.message,
+    });
   }
   return changed;
+}
+
+/** Turns a network or server error into a plain sentence. */
+export function plainSyncProblem(error) {
+  const text = String(error || '');
+  if (/failed to fetch|networkerror|fetch failed|load failed|network request failed/i.test(text)) {
+    return 'This device could not reach the server. Check the internet connection, then try Sync now.';
+  }
+  if (/sign in|seat|revoked/i.test(text)) {
+    return 'This device is signed out or no longer has a seat. Sign in again to sync.';
+  }
+  return 'The server could not finish the sync. Try Sync now.';
 }
 
 /** One line for the Settings card. */
 export function syncSummary() {
   if (!auth.signedIn) return 'Local mode — this browser has no session, so there is nothing to sync.';
-  if (sync.status === 'syncing') return sync.queued ? `Pushing ${sync.queued} change(s), then pulling…` : 'Syncing…';
-  if (sync.status === 'error') return `Sync failed: ${sync.error}`;
-  if (sync.status === 'synced') {
-    const when = sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleTimeString() : 'just now';
-    const waiting = sync.queued ? ` · ${sync.queued} change(s) waiting to push` : '';
-    return `Up to date — synced at ${when}, at change ${sync.cursor}${waiting}.`;
+  const when = sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleTimeString() : null;
+  const changes = (n) => `${n} change${n === 1 ? '' : 's'}`;
+  if (sync.status === 'syncing') {
+    return sync.queued ? `Sending ${changes(sync.queued)} from this device, then checking for updates…` : 'Checking for updates…';
   }
-  return 'Not synced yet.';
+  if (sync.status === 'error') {
+    return `${when ? `This device has not synced since ${when}.` : 'This device has not synced yet.'} ${plainSyncProblem(sync.error)}`;
+  }
+  if (sync.status === 'synced') {
+    if (sync.queued) {
+      return `${when ? `Last synced at ${when}` : 'Synced'}, but ${changes(sync.queued)} from this device still wait to send.`;
+    }
+    return when ? `Up to date. Last synced at ${when}.` : 'Up to date.';
+  }
+  return when ? `Last synced at ${when}.` : 'Not synced yet.';
 }

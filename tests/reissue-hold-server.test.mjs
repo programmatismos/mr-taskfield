@@ -86,7 +86,7 @@ async function startServer(t) {
   };
 }
 
-async function signIn(base, email) {
+async function signIn(base, email, { userAgent = null } = {}) {
   const linkRes = await fetch(`${base}/api/auth/magic-link`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -94,7 +94,10 @@ async function signIn(base, email) {
   });
   assert.equal(linkRes.status, 200);
   const { devLink } = await linkRes.json();
-  const verifyRes = await fetch(devLink, { redirect: 'manual' });
+  const verifyRes = await fetch(devLink, {
+    redirect: 'manual',
+    ...(userAgent ? { headers: { 'user-agent': userAgent } } : {}),
+  });
   const sid = cookieHeader(verifyRes, 'sid');
   const did = cookieHeader(verifyRes, 'did');
   if (verifyRes.status !== 302 || !sid || !did) {
@@ -205,6 +208,104 @@ test('a reissued smaller key keeps the old four seat limit until activation', as
   assert.equal(fifth.status, 302);
   assert.match(fifth.location, /refused=seat_limit/);
   assert.match(fifth.location, /seats=4/);
+});
+
+test('the admin action log records paid edits, reissues, refunds, revokes and End hold', async (t) => {
+  const { admin, orderId } = await setupFourSeatAccount(t);
+
+  await json(await admin(`/api/orders/${orderId}`, { method: 'PATCH', body: { notes: 'Changed by phone' } }));
+  let overview = await json(await admin('/api/overview'));
+  let entry = overview.actions.find((a) => a.action === 'paid_order_edit' && a.orderId === orderId);
+  assert.ok(entry, 'a paid order edit is logged');
+  assert.ok(Date.parse(entry.createdAt) > 0, 'the log entry has a time');
+  assert.equal(entry.customerEmail, EMAIL);
+  assert.match(entry.reason, /Paid order edited: notes updated\./);
+
+  await json(await admin(`/api/orders/${orderId}`, { method: 'PATCH', body: { seats: 2 } }));
+  overview = await json(await admin('/api/overview'));
+  entry = overview.actions.find((a) => a.action === 'reissue' && a.orderId === orderId);
+  assert.ok(entry, 'a paid order reissue is logged');
+  assert.ok(Date.parse(entry.createdAt) > 0);
+  assert.match(entry.reason, /seats 4 -> 2/);
+  assert.match(entry.reason, /old key revoked/i);
+
+  await json(await admin(`/api/orders/${orderId}/end-hold`, { method: 'POST', body: {} }));
+  overview = await json(await admin('/api/overview'));
+  entry = overview.actions.find((a) => a.action === 'end_hold' && a.orderId === orderId);
+  assert.ok(entry, 'End hold is logged');
+  assert.ok(Date.parse(entry.createdAt) > 0);
+  assert.match(entry.reason, /seat hold/i);
+  assert.match(entry.reason, /order stays paid/i);
+
+  await json(await admin(`/api/orders/${orderId}/refund`, { method: 'POST', body: {} }));
+  overview = await json(await admin('/api/overview'));
+  entry = overview.actions.find((a) => a.action === 'refund' && a.orderId === orderId);
+  assert.ok(entry, 'a refund is logged');
+  assert.ok(Date.parse(entry.createdAt) > 0);
+  assert.match(entry.reason, /Refunded in the admin portal; licence key revoked\./);
+
+  const issued = await json(await admin('/api/licences', {
+    method: 'POST',
+    body: { customerEmail: EMAIL, seats: 1 },
+  }), 201);
+  await json(await admin(`/api/licences/${issued.licence.id}/revoke`, { method: 'POST', body: {} }));
+  overview = await json(await admin('/api/overview'));
+  entry = overview.actions.find((a) => a.action === 'revoke' && a.licenceId === issued.licence.id);
+  assert.ok(entry, 'a licence revoke is logged');
+  assert.ok(Date.parse(entry.createdAt) > 0);
+  assert.equal(entry.orderId, null);
+  assert.equal(entry.customerEmail, EMAIL);
+  assert.match(entry.reason, /revoked in the admin portal/i);
+  assert.equal(overview.actions[0].action, 'revoke', 'newest action comes first');
+});
+
+test('a sync conflict names the device whose version won', async (t) => {
+  const { base, adminBase } = await startServer(t);
+  const admin = await adminLogin(adminBase);
+  const created = await json(await admin('/api/orders', {
+    method: 'POST',
+    body: { customerEmail: EMAIL, customerName: 'Customer', seats: 2, amount: 20, currency: 'USD' },
+  }), 201);
+  const orderId = created.order.id;
+  await json(await admin(`/api/orders/${orderId}/pay`, { method: 'POST', body: {} }));
+  const overview = await json(await admin('/api/overview'));
+  const key = overview.orders.find((o) => o.id === orderId).licence.key;
+
+  const firefox = await signIn(base, EMAIL, {
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101 Firefox/120.0',
+  });
+  assert.equal(firefox.refused, false);
+  await json(await browserFetch(base, firefox.cookie, '/api/account/license', {
+    method: 'POST',
+    body: { key },
+  }));
+  const chrome = await signIn(base, EMAIL, {
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+  });
+  assert.equal(chrome.refused, false);
+
+  const state = await json(await browserFetch(base, firefox.cookie, '/api/state'));
+  const createdTask = await json(await browserFetch(base, firefox.cookie, '/api/tasks', {
+    method: 'POST',
+    body: { fieldId: state.fields[0].id, title: 'Shared task' },
+  }));
+  const task = createdTask.tasks.find((x) => x.title === 'Shared task');
+  assert.ok(task);
+
+  const first = await json(await browserFetch(base, firefox.cookie, '/api/sync/push', {
+    method: 'POST',
+    body: { rows: [{ entity: 'task', id: task.id, baseRev: task.rev, title: 'Firefox version' }], cursor: 0 },
+  }));
+  assert.equal(first.applied.length, 1);
+
+  const second = await json(await browserFetch(base, chrome.cookie, '/api/sync/push', {
+    method: 'POST',
+    body: { rows: [{ entity: 'task', id: task.id, baseRev: task.rev, title: 'Chrome stale version' }], cursor: 0 },
+  }));
+  assert.equal(second.applied.length, 0);
+  assert.equal(second.conflicts.length, 1);
+  assert.equal(second.conflicts[0].winner.name, 'Firefox on Windows');
+  assert.equal(second.conflicts[0].current.title, 'Firefox version');
 });
 
 test('End hold drops the account to Free without a refund and keeps the replacement key valid', async (t) => {

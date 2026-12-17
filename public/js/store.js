@@ -340,6 +340,12 @@ export const accountApi = {
   updateProfile: (displayName) => accountRequest('PATCH', '/api/account', { displayName }),
   activateLicense: (key) => accountRequest('POST', '/api/account/license', { key }),
   deactivateLicense: () => accountRequest('DELETE', '/api/account/license'),
+  emailLicense: async () => {
+    const res = await fetch('/api/account/license/email', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not send the licence key');
+    return data;
+  },
   // Signing out every other device keeps this one: the seat escape hatch.
   revokeOtherDevices: async () => {
     const res = await fetch('/api/auth/devices', { method: 'DELETE' });

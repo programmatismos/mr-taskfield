@@ -5,7 +5,9 @@ depend on each other, and shows them on a timeline. It has reminders, notes,
 a backup export, and a graph view of how tasks connect.
 
 The data stays on your computer in a local SQLite database. It runs as a local
-web app or as a Windows desktop app.
+web app or as a Windows desktop app. Signed-in accounts also sync between
+devices. Settings -> Sync shows in plain words when this device has not synced,
+which changes are still waiting to send, and which device won a conflict.
 
 ## Run the web app
 
@@ -72,7 +74,9 @@ link, and payment issues the key by itself. Refunding an order or
 revoking a key blocks that key and deactivates it. The Licences tab issues and
 revokes keys directly. The Accounts tab lists accounts and their active
 licences. Each tab has a search box and a status filter; the line beside them
-shows how many rows match. Without the env vars, the admin routes do not exist and the URL shows
+shows how many rows match. The Action log tab records each paid-order edit,
+reissue, refund, key revoke, End hold and account deactivation with the time,
+order and reason. Without the env vars, the admin routes do not exist and the URL shows
 the normal app. Put the server behind HTTPS before you use the portal on the
 internet.
 
@@ -135,7 +139,14 @@ customer once in a plain-text email through [Resend](https://resend.com).
 Without these vars, no email is sent and you copy the key as below. A paid
 order has an **Email key** or **Resend key** button, so you can send the key
 again by hand. If an email fails, the order shows `Email failed` and you can
-use the button to try again. Resend needs a verified domain for the `MAIL_FROM`
+use the button to try again. A signed-in customer can click **Send my licence key**
+on the Licence tab to email their own active or unused key to the account address.
+The server also checks for active licences that expire within 7 days and emails
+one reminder for each licence before it expires. Set `EXPIRY_REMINDER_DAYS` to
+change that window, or `EXPIRY_REMINDER_POLL_MS` to change the check interval.
+The Orders tab **Needs attention** card lists licences expiring soon, and the
+Licences tab marks them **Expires soon**.
+Resend needs a verified domain for the `MAIL_FROM`
 address, unless you test with `onboarding@resend.dev` (see below).
 
 In the admin portal, add an order and click **Polar payment link**. Copy the

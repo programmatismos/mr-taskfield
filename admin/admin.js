@@ -1,7 +1,7 @@
 const blankFilters = () => ({ q: '', status: 'all' });
 const state = {
   signedIn: null, data: null, tab: 'orders', editing: null, error: '', message: '',
-  filters: { orders: blankFilters(), licences: blankFilters(), accounts: blankFilters() },
+  filters: { orders: blankFilters(), licences: blankFilters(), accounts: blankFilters(), actions: blankFilters() },
 };
 
 const app = document.getElementById('app');
@@ -88,8 +88,9 @@ function attentionView(data) {
   const unpaid = data.attention?.unpaid ?? [];
   const failed = data.attention?.emailFailed ?? [];
   const holds = data.attention?.replacementPending ?? [];
+  const expiring = data.attention?.expiring ?? [];
   const recent = data.attention?.unpaidRecent ?? 0;
-  if (!unpaid.length && !failed.length && !holds.length) return '';
+  if (!unpaid.length && !failed.length && !holds.length && !expiring.length) return '';
   const unpaidList = unpaid.length
     ? `<h3>Payment link not paid yet (${unpaid.length})</h3>
       <ul class="attention-list">${unpaid.map((o) => `<li>
@@ -111,12 +112,19 @@ function attentionView(data) {
         <button type="button" class="small" data-action="end-hold" data-id="${esc(o.id)}">End hold</button>
       </li>`).join('')}</ul>`
     : '';
+  const expiringList = expiring.length
+    ? `<h3>Licences expiring soon (${expiring.length})</h3>
+      <ul class="attention-list">${expiring.map((l) => `<li>
+        <span><strong>${esc(l.customerEmail)}</strong> · ${esc(l.seats)} seat${l.seats === 1 ? '' : 's'} · expires ${esc(fmtDate(l.expiresAt))}</span>
+      </li>`).join('')}</ul>`
+    : '';
   const recentNote = recent
     ? `<p class="muted small attention-recent">${recent === 1 ? '1 new payment link was' : `${recent} new payment links were`} made in the last 10 minutes. ${recent === 1 ? 'It shows' : 'They show'} here after 10 minutes if still unpaid.</p>`
     : '';
   return `<div class="card attention">
       <h2>Needs attention</h2>
       ${holdList}
+      ${expiringList}
       ${unpaidList}
       ${failedList}
       ${recentNote}
@@ -242,6 +250,7 @@ function licencesView(data) {
     ...[...known, ...extras].map((s) => [s, cap(s), data.licences.filter((l) => l.status === s).length]),
   ];
   const heldLicenceIds = new Set(data.orders.filter((o) => o.reissueHold && o.licenceId).map((o) => o.licenceId));
+  const expiringIds = new Set((data.attention?.expiring ?? []).map((l) => l.id));
   const rows = shownLicences.map((l) => {
     const actions = l.status === 'active'
       ? `<button type="button" class="danger small" data-action="revoke-licence" data-id="${esc(l.id)}">Revoke key</button>`
@@ -251,7 +260,7 @@ function licencesView(data) {
       <td>${esc(l.customerEmail)}</td>
       <td class="num">${esc(l.seats)}</td>
       <td>${esc(fmtDate(l.expiresAt))}</td>
-      <td>${badge(l.status)}${heldLicenceIds.has(l.id) ? '<br><span class="muted small status-note">Old key holds seats</span>' : ''}</td>
+      <td>${badge(l.status)}${expiringIds.has(l.id) ? '<br><span class="badge pending">Expires soon</span>' : ''}${heldLicenceIds.has(l.id) ? '<br><span class="muted small status-note">Old key holds seats</span>' : ''}</td>
       <td class="key-cell">${keyCell(l)}</td>
       <td>${l.activatedBy ? esc(l.activatedBy) : '<span class="muted">Not activated</span>'}</td>
       <td class="actions-cell">${actions}</td>
@@ -311,13 +320,54 @@ function accountsView(data) {
     </div>`;
 }
 
+const ACTION_LABELS = {
+  paid_order_edit: 'Paid order edit',
+  reissue: 'Reissue',
+  refund: 'Refund',
+  revoke: 'Revoke key',
+  end_hold: 'End hold',
+  deactivate: 'Deactivate',
+};
+const actionLabel = (action) => ACTION_LABELS[action] || cap(String(action || '').replace(/_/g, ' '));
+
+function actionsView(data) {
+  const actions = data.actions ?? [];
+  const f = state.filters.actions;
+  const q = f.q.trim().toLowerCase();
+  const matches = (a) => (f.status === 'all' || a.action === f.status)
+    && (!q || haystack([actionLabel(a.action), a.action, a.orderId, a.customerEmail, a.reason]).includes(q));
+  const shown = actions.filter(matches);
+  const known = Object.keys(ACTION_LABELS).filter((a) => actions.some((x) => x.action === a));
+  const extras = [...new Set(actions.map((a) => a.action))].filter((a) => !known.includes(a));
+  const options = [
+    ['all', 'All actions', actions.length],
+    ...[...known, ...extras].map((a) => [a, actionLabel(a), actions.filter((x) => x.action === a).length]),
+  ];
+  const rows = shown.map((a) => `<tr>
+      <td>${esc(fmtDateTime(a.createdAt))}</td>
+      <td><span class="badge">${esc(actionLabel(a.action))}</span></td>
+      <td>${a.orderId ? `<code>${esc(a.orderId)}</code>` : '<span class="muted">—</span>'}</td>
+      <td>${a.customerEmail ? esc(a.customerEmail) : '<span class="muted">—</span>'}</td>
+      <td>${esc(a.reason)}</td>
+    </tr>`).join('');
+
+  return `${filterBar({ tab: 'actions', noun: 'actions', placeholder: 'Search action log', options, total: actions.length, shown: shown.length })}
+    <div class="table-wrap">
+      ${rows ? `<table>
+        <thead><tr><th>Time</th><th>Action</th><th>Order</th><th>Customer</th><th>Reason</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>` : `<p class="empty">${actions.length ? 'No actions match the search and action filter.' : 'No admin actions recorded yet.'}</p>`}
+    </div>`;
+}
+
 function dashboardView() {
-  const data = state.data ?? { orders: [], licences: [], accounts: [] };
-  const counts = { orders: data.orders.length, licences: data.licences.length, accounts: data.accounts.length };
+  const data = state.data ?? { orders: [], licences: [], accounts: [], actions: [] };
+  const counts = { orders: data.orders.length, licences: data.licences.length, accounts: data.accounts.length, actions: (data.actions ?? []).length };
   let body = '';
   if (state.tab === 'orders') body = ordersView(data);
   else if (state.tab === 'licences') body = licencesView(data);
-  else body = accountsView(data);
+  else if (state.tab === 'accounts') body = accountsView(data);
+  else body = actionsView(data);
 
   return `<div class="topbar">
       <h1>Mr. TaskField admin</h1>
@@ -327,6 +377,7 @@ function dashboardView() {
       <button type="button" data-tab="orders" class="${state.tab === 'orders' ? 'active' : ''}">Orders (${counts.orders})</button>
       <button type="button" data-tab="licences" class="${state.tab === 'licences' ? 'active' : ''}">Licences (${counts.licences})</button>
       <button type="button" data-tab="accounts" class="${state.tab === 'accounts' ? 'active' : ''}">Accounts (${counts.accounts})</button>
+      <button type="button" data-tab="actions" class="${state.tab === 'actions' ? 'active' : ''}">Action log (${counts.actions})</button>
     </div>
     ${state.message ? `<p class="notice">${esc(state.message)}</p>` : ''}
     ${state.error ? `<p class="error">${esc(state.error)}</p>` : ''}

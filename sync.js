@@ -28,6 +28,16 @@ CREATE TABLE IF NOT EXISTS sync_changes (
 
 CREATE INDEX IF NOT EXISTS idx_changes_user_seq ON sync_changes(user_id, seq);
 
+CREATE TABLE IF NOT EXISTS sync_row_devices (
+  user_id TEXT NOT NULL,
+  entity TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  device_id TEXT,
+  at TEXT NOT NULL,
+  PRIMARY KEY (user_id, entity, entity_id, rev)
+);
+
 CREATE TRIGGER IF NOT EXISTS trg_fields_change_insert AFTER INSERT ON fields BEGIN
   INSERT INTO sync_changes (user_id, entity, entity_id, rev, kind, at)
   VALUES (NEW.user_id, 'field', NEW.id, NEW.rev,
@@ -268,11 +278,30 @@ const revOf = (entity, userId, id) => {
   return db.prepare(`SELECT rev, deleted_at FROM ${table} WHERE id = ? AND user_id = ?`).get(id, userId)?.rev ?? 0;
 };
 
-const conflict = (entity, id, current) => {
+const conflict = (entity, id, current, winner = null) => {
   const err = new Error('A newer version is on the server');
-  err.conflict = { entity, id, current };
+  err.conflict = { entity, id, current, winner };
   return err;
 };
+
+const now = () => new Date().toISOString();
+
+function recordRevisionDevice(userId, entity, entityId, rev, deviceId) {
+  if (!deviceId) return;
+  db.prepare(`INSERT INTO sync_row_devices (user_id, entity, entity_id, rev, device_id, at)
+    VALUES (?,?,?,?,?,?)
+    ON CONFLICT(user_id, entity, entity_id, rev) DO UPDATE SET device_id = excluded.device_id, at = excluded.at`)
+    .run(userId, entity, entityId, rev, deviceId, now());
+}
+
+// The device that wrote the revision now on the server, when this app saw that write.
+function winnerDeviceFor(userId, entity, entityId, rev) {
+  const row = db.prepare(`SELECT d.id, d.name FROM sync_row_devices s
+    JOIN devices d ON d.id = s.device_id
+    WHERE s.user_id = ? AND s.entity = ? AND s.entity_id = ? AND s.rev = ?`)
+    .get(userId, entity, entityId, rev);
+  return row ? { id: row.id, name: row.name } : null;
+}
 
 /** The server's version of a row, in the same shape pull returns. */
 function snapshotOf(entity, userId, id) {
@@ -314,7 +343,11 @@ export function pushChanges({ userId, deviceId, cursor = null, rows = [] }) {
       continue;
     }
     try {
-      applied.push(tx(() => applyRow(entity, row, userId)));
+      applied.push(tx(() => {
+        const result = applyRow(entity, row, userId);
+        recordRevisionDevice(userId, result.entity, result.id, result.rev, deviceId);
+        return result;
+      }));
     } catch (err) {
       if (err.conflict) conflicts.push(err.conflict);
       else rejected.push({ entity, id: row.id, reason: err.message || 'That row could not be applied' });
@@ -348,13 +381,17 @@ function applyFieldRow(row, baseRev, userId) {
     return { entity: 'field', from: row.id, id, rev: revOf('field', userId, id) };
   }
 
-  if ((current.rev ?? 0) !== baseRev) throw conflict('field', row.id, snapshotOf('field', userId, row.id));
+  if ((current.rev ?? 0) !== baseRev) {
+    throw conflict('field', row.id, snapshotOf('field', userId, row.id), winnerDeviceFor(userId, 'field', row.id, current.rev ?? 0));
+  }
 
   if (row.deleted) {
     if (!current.deleted_at) deleteField(row.id);
     return { entity: 'field', from: row.id, id: row.id, rev: revOf('field', userId, row.id) };
   }
-  if (current.deleted_at) throw conflict('field', row.id, { id: row.id, rev: current.rev ?? 0, deleted: true });
+  if (current.deleted_at) {
+    throw conflict('field', row.id, { id: row.id, rev: current.rev ?? 0, deleted: true }, winnerDeviceFor(userId, 'field', row.id, current.rev ?? 0));
+  }
 
   updateField(row.id, { name: row.name, description: row.description, color: row.color, priorityUrgency: row.priorityUrgency });
   return { entity: 'field', from: row.id, id: row.id, rev: revOf('field', userId, row.id) };
@@ -382,13 +419,17 @@ function applyTaskRow(row, baseRev, userId) {
     return { entity: 'task', from: row.id, id, rev: revOf('task', userId, id) };
   }
 
-  if ((current.rev ?? 0) !== baseRev) throw conflict('task', row.id, snapshotOf('task', userId, row.id));
+  if ((current.rev ?? 0) !== baseRev) {
+    throw conflict('task', row.id, snapshotOf('task', userId, row.id), winnerDeviceFor(userId, 'task', row.id, current.rev ?? 0));
+  }
 
   if (row.deleted) {
     if (!current.deleted_at) deleteTask(row.id);
     return { entity: 'task', from: row.id, id: row.id, rev: revOf('task', userId, row.id) };
   }
-  if (current.deleted_at) throw conflict('task', row.id, { id: row.id, rev: current.rev ?? 0, deleted: true });
+  if (current.deleted_at) {
+    throw conflict('task', row.id, { id: row.id, rev: current.rev ?? 0, deleted: true }, winnerDeviceFor(userId, 'task', row.id, current.rev ?? 0));
+  }
 
   // Completion and reopening go through their own rules, so recurrence and the
   // series bookkeeping are not re-implemented here.

@@ -165,6 +165,18 @@ CREATE TABLE IF NOT EXISTS payment_events (
   type TEXT,
   received_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS admin_actions (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  action TEXT NOT NULL,
+  order_id TEXT,
+  licence_id TEXT,
+  customer_email TEXT,
+  reason TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at);
 `);
 
   // Orders made before payments existed lack these columns.
@@ -315,6 +327,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
     return [...users];
   }
 
+  function logAction(action, { orderId = null, licenceId = null, customerEmail = null, reason }) {
+    db.prepare(`INSERT INTO admin_actions (id, created_at, action, order_id, licence_id, customer_email, reason)
+      VALUES (?,?,?,?,?,?,?)`).run(`act-${randomUUID()}`, now(), action, orderId, licenceId, customerEmail, reason);
+  }
+
   /* ---------- orders ---------- */
 
   function getOrder(id) {
@@ -400,6 +417,12 @@ CREATE TABLE IF NOT EXISTS payment_events (
       // A reissued order can be refunded before the new key is activated. Clear
       // the old activation's reissue hold, so the account drops back to Free.
       for (const userId of clearReissueHolds(id, 'refund')) enforceSeats(userId);
+      logAction('refund', {
+        orderId: order.id,
+        licenceId: order.licence_id,
+        customerEmail: order.customer_email,
+        reason: 'Refunded in the admin portal; licence key revoked.',
+      });
     });
   }
 
@@ -421,6 +444,12 @@ CREATE TABLE IF NOT EXISTS payment_events (
       const users = clearReissueHolds(id, 'hold_ended');
       if (!users.length) throw new HttpError(400, 'This order has no pending replacement-key hold to end');
       for (const userId of users) enforceSeats(userId);
+      logAction('end_hold', {
+        orderId: order.id,
+        licenceId: order.licence_id,
+        customerEmail: order.customer_email,
+        reason: `Ended the old key seat hold (${users.length} account${users.length === 1 ? '' : 's'} dropped to Free); order stays paid and replacement key stays valid.`,
+      });
       return { accounts: users.length };
     });
   }
@@ -441,6 +470,8 @@ CREATE TABLE IF NOT EXISTS payment_events (
       const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
       const sets = [];
       const args = [];
+      const changes = [];
+      const expiryLabel = (value) => (value ? value.slice(0, 10) : 'never');
       let newEmail = order.customer_email;
       let emailChanged = false;
       if (has('customerEmail')) {
@@ -449,15 +480,28 @@ CREATE TABLE IF NOT EXISTS payment_events (
           emailChanged = true;
           sets.push('customer_email = ?');
           args.push(newEmail);
+          changes.push(`email ${order.customer_email} -> ${newEmail}`);
         }
       }
-      if (has('customerName')) { sets.push('customer_name = ?'); args.push(parseText(body.customerName, 120)); }
-      if (has('notes')) { sets.push('notes = ?'); args.push(parseText(body.notes, 1000)); }
+      if (has('customerName')) {
+        const newName = parseText(body.customerName, 120);
+        sets.push('customer_name = ?');
+        args.push(newName);
+        if (newName !== (order.customer_name ?? null)) changes.push('customer name updated');
+      }
+      if (has('notes')) {
+        const newNotes = parseText(body.notes, 1000);
+        sets.push('notes = ?');
+        args.push(newNotes);
+        if (newNotes !== (order.notes ?? null)) changes.push('notes updated');
+      }
 
       const newSeats = has('seats') ? parseSeats(body.seats) : order.seats;
       const newExpires = has('expiresAt') ? parseExpiry(body.expiresAt) : order.expires_at;
       const seatsChanged = newSeats !== order.seats;
       const expiryChanged = newExpires !== order.expires_at;
+      if (seatsChanged) changes.push(`seats ${order.seats} -> ${newSeats}`);
+      if (expiryChanged) changes.push(`expiry ${expiryLabel(order.expires_at)} -> ${expiryLabel(newExpires)}`);
       if (has('amount')) {
         const cents = parseCents(body.amount);
         if (cents !== order.amount_cents) {
@@ -511,6 +555,19 @@ CREATE TABLE IF NOT EXISTS payment_events (
       }
       if (reissue) {
         console.log(`[payments] Order ${order.id} edited: old key revoked and a new key issued (${newSeats} seats, expires ${newExpires ? newExpires.slice(0, 10) : 'never'})`);
+        logAction('reissue', {
+          orderId: order.id,
+          licenceId,
+          customerEmail: newEmail,
+          reason: `Reissued key after paid order edit: ${changes.join('; ')}. Old key revoked; new key issued.`,
+        });
+      } else if (paid && changes.length) {
+        logAction('paid_order_edit', {
+          orderId: order.id,
+          licenceId,
+          customerEmail: newEmail,
+          reason: `Paid order edited: ${changes.join('; ')}.`,
+        });
       }
       return { changed: true, emailCleared, keyReissued: reissue, licenceId };
     });
@@ -751,6 +808,12 @@ CREATE TABLE IF NOT EXISTS payment_events (
       .run(data?.id ? String(data.id) : null, stamp, stamp, order.id);
     if (order.licence_id) revokeLicenceRow(order.licence_id, 'refund');
     for (const userId of clearReissueHolds(order.id, 'refund')) enforceSeats(userId);
+    logAction('refund', {
+      orderId: order.id,
+      licenceId: order.licence_id,
+      customerEmail: order.customer_email,
+      reason: 'Refunded by a Polar webhook; licence key revoked.',
+    });
   }
 
   function webhookKeys(secret) {
@@ -994,6 +1057,14 @@ CREATE TABLE IF NOT EXISTS payment_events (
       const pending = clearReissueHolds(licence.order_id, 'admin');
       revokeLicenceRow(id, 'admin');
       for (const userId of pending) enforceSeats(userId);
+      logAction('revoke', {
+        orderId: licence.order_id,
+        licenceId: licence.id,
+        customerEmail: licence.customer_email,
+        reason: pending.length
+          ? 'Licence key revoked in the admin portal; old key seat hold ended.'
+          : 'Licence key revoked in the admin portal.',
+      });
     });
   }
 
@@ -1004,6 +1075,15 @@ CREATE TABLE IF NOT EXISTS payment_events (
       if (!row.revoked_at) {
         db.prepare('UPDATE licenses SET revoked_at = ? WHERE id = ?').run(now(), activationId);
         enforceSeats(row.user_id);
+        const user = db.prepare('SELECT email FROM users WHERE id = ?').get(row.user_id);
+        const licence = db.prepare('SELECT * FROM admin_licences WHERE revoked_at IS NULL').all()
+          .find((l) => sha(keyForLicence(l)) === row.key_hash);
+        logAction('deactivate', {
+          orderId: licence?.order_id ?? null,
+          licenceId: licence?.id ?? null,
+          customerEmail: licence?.customer_email ?? user?.email ?? null,
+          reason: 'Licence deactivated from the Accounts tab; account dropped to Free.',
+        });
       }
     });
   }
@@ -1082,17 +1162,34 @@ CREATE TABLE IF NOT EXISTS payment_events (
     // stored) count as old.
     const recentCutoff = new Date(Date.now() - UNPAID_GRACE_MS).toISOString();
     const pendingLinks = orders.filter((o) => o.status === 'pending' && o.checkoutUrl);
+    const expiryDays = Math.max(1, Math.floor(Number(process.env.EXPIRY_REMINDER_DAYS || 7)) || 7);
+    const expiryCutoff = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000).toISOString();
+    const expiring = licences
+      .filter((l) => l.status === 'active' && l.expiresAt && l.expiresAt > stamp && l.expiresAt <= expiryCutoff)
+      .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt));
     const attention = {
       unpaid: pendingLinks.filter((o) => !o.checkoutAt || o.checkoutAt <= recentCutoff).reverse(),
       unpaidRecent: pendingLinks.filter((o) => o.checkoutAt && o.checkoutAt > recentCutoff).length,
       emailFailed: emailOn() ? orders.filter((o) => o.status === 'paid' && o.emailError) : [],
       replacementPending: orders.filter((o) => o.reissueHold),
+      expiring,
     };
+
+    const actions = db.prepare('SELECT * FROM admin_actions ORDER BY created_at DESC, rowid DESC').all().map((a) => ({
+      id: a.id,
+      createdAt: a.created_at,
+      action: a.action,
+      orderId: a.order_id ?? null,
+      licenceId: a.licence_id ?? null,
+      customerEmail: a.customer_email ?? null,
+      reason: a.reason,
+    }));
 
     return {
       orders,
       licences,
       accounts,
+      actions,
       attention,
       payments: {
         polar: {

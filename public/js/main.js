@@ -18,7 +18,7 @@ import {
   startForm, taskFormHtml, bindForm, form, formIsDirty, saveForm, confirmDiscard,
 } from './task-form.js';
 import { openPalette } from './palette.js';
-import { syncNow, sync, syncSummary } from './sync.js';
+import { syncNow, sync, syncSummary, plainSyncProblem } from './sync.js';
 import { initTheme, applyTheme } from './theme.js';
 import { initReminders, openRemindersPanel } from './reminders.js';
 import { reissueSignOutText, reissueBanner as reissueBannerHtml, reissueLicenceStatus } from './reissue.js';
@@ -499,11 +499,25 @@ function profilePanel() {
 }
 
 function syncPanel() {
+  const syncTime = sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleString() : null;
+  const problem = sync.status === 'error'
+    ? `<div class="small warn" style="margin-top:8px"><b>This device has not synced${syncTime ? ` since ${esc(syncTime)}` : ' yet'}.</b> ${esc(plainSyncProblem(sync.error))}</div>`
+    : '';
+  const waitingCount = sync.queued || sync.waiting.length;
+  const waiting = sync.status !== 'syncing' && waitingCount
+    ? `<div class="small warn" style="margin-top:8px"><b>${waitingCount} change${waitingCount === 1 ? '' : 's'} waiting to send from this device.</b> ${esc(sync.waiting.length ? sync.waiting.map((w) => w.label).join(', ') : 'These changes stay on this device until sync works.')}</div>`
+    : '';
+  const rejected = sync.lastRejected.length
+    ? `<div class="small warn" style="margin-top:8px"><b>Some changes were not saved.</b> ${esc(sync.lastRejected.map((r) => `${r.label}: ${r.reason}`).join(' · '))}</div>`
+    : '';
+  const conflicts = sync.lastConflicts.length
+    ? `<div class="small warn" style="margin-top:8px"><b>Another device changed the same item.</b> ${esc(sync.lastConflicts.map((c) => `${c.label}: ${c.winner ? `the version from ${c.winner} won` : 'the newer version on the server won'}`).join(' · '))}. The winning version replaced the change from this device. <button class="btn btn-sm" data-action="dismiss-sync-conflicts">Dismiss</button></div>`
+    : '';
   const syncCard = card('Sync', `
             <div class="spread" style="gap:10px">
               <span class="small ${sync.status === 'error' ? 'warn' : 'muted'}">${esc(syncSummary())}</span>
               ${auth.signedIn ? '<button class="btn btn-sm" data-action="sync-now">Sync now</button>' : ''}
-            </div>`);
+            </div>${problem}${waiting}${rejected}${conflicts}`);
   const notice = seatRefusal === null ? '' : `<div class="small warn" style="margin-bottom:8px">${esc(seatMessage(seatRefusal))}</div>`;
   if (!auth.signedIn) {
     return syncCard + (notice
@@ -611,6 +625,7 @@ function licensePanel() {
             ${licence.expired ? '<span class="small warn">This licence has expired; the account is back on Free.</span>' : ''}
           </div>`;
 
+  const email = account.profile?.email || auth.user?.email || 'your account email';
   return card('Licence', `
           <form class="stack" style="gap:8px" data-action="activate-license">
             <label class="small" for="license-key">Licence key</label>
@@ -621,6 +636,7 @@ function licensePanel() {
             <span class="small muted">The key is checked on the server and stored as a hash; activating a new key replaces the old one.</span>
           </form>
           <div style="margin-top:8px">${status}</div>
+          <div class="spread" style="margin-top:10px"><span class="small muted">Need the key again? Email it to ${esc(email)}.</span><button class="btn btn-sm" data-action="email-license">Send my licence key</button></div>
           ${licence ? '<div class="spread" style="margin-top:10px"><span class="small muted">Deactivating frees the key for another account.</span><button class="btn btn-sm" data-action="deactivate-license">Deactivate</button></div>' : ''}`);
 }
 
@@ -1006,9 +1022,15 @@ document.addEventListener('click', async (ev) => {
     case 'sync-now': {
       const changed = await syncNow();
       render();
-      toast(sync.status === 'error' ? sync.error : changed ? 'Synced' : 'Already up to date');
+      toast(sync.status === 'error'
+        ? plainSyncProblem(sync.error)
+        : sync.lastConflicts.length ? 'Synced, but another device won a conflict' : changed ? 'Synced' : 'Already up to date');
       break;
     }
+    case 'dismiss-sync-conflicts':
+      sync.lastConflicts = [];
+      render();
+      break;
     case 'settings-tab':
       go(`#/settings?tab=${actionEl.dataset.tab || 'profile'}`);
       break;
@@ -1145,6 +1167,14 @@ document.addEventListener('click', async (ev) => {
         toast(`Licence deactivated${signedOutNote(out?.revokedDevices)}`);
       } catch (err) {
         toast(err.message);
+      }
+      break;
+    case 'email-license':
+      try {
+        const out = await accountApi.emailLicense();
+        toast(`Licence key sent to ${out.email || account.profile?.email || 'your account email'}`);
+      } catch (err) {
+        toast(err.message, { important: true });
       }
       break;
     case 'sign-out':

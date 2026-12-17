@@ -20,6 +20,8 @@ import {
   readPreferences, setPriorityUrgency,
 } from './account.js';
 import { keysSnapshot, addKey, removeKey, setPrimaryKey, setKeyModel, checkKey } from './keys.js';
+import { sendLicenceRecoveryEmail } from './licence-email.js';
+import { startExpiryReminders, expiryReminderDays } from './licence-reminders.js';
 import { draftFor } from './ai.js';
 import { exportBackup, importBackup, backupFile } from './backup.js';
 
@@ -437,6 +439,17 @@ const routes = [
     });
     return send(res, 200, { ...accountSnapshot(actor.userId), revokedDevices });
   }],
+  // Email the signed-in account its own licence key. No key goes back in the response.
+  ['POST', /^\/api\/account\/license\/email$/, async (req, res, _params, actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in first');
+    try {
+      const result = await sendLicenceRecoveryEmail(actor.userId, emailConfig);
+      return send(res, 200, { ok: true, ...result });
+    } catch (err) {
+      if (err?.retryAfter) res.setHeader('retry-after', String(err.retryAfter));
+      throw err;
+    }
+  }],
 
   // Provider keys belong to whoever is acting, local mode included, so these routes
   // take the actor's user id instead of demanding a session.
@@ -804,6 +817,10 @@ if (emailConfig.apiKey || emailConfig.from) {
   else console.log('[email] Licence key emails are on (Resend)');
 }
 
+if (emailConfig.apiKey && emailConfig.from) {
+  console.log(`[email] Licence expiry reminders are on (${expiryReminderDays()} days before expiry)`);
+}
+
 // The admin portal exists only when both env vars are set. Without them this
 // module is never loaded and every admin URL behaves like an ordinary app URL.
 let adminPortal = null;
@@ -902,6 +919,8 @@ if (process.env.PUBLIC_PORT) {
     });
   }
 }
+
+startExpiryReminders(emailConfig);
 
 server.listen(PORT, HOST, () => {
   console.log(`Mr. TaskField v${APP_VERSION} on http://${HOST}:${PORT}`);
