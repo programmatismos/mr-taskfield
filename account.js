@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS licenses (
   seats INTEGER NOT NULL DEFAULT 1,
   expires_at TEXT,
   activated_at TEXT NOT NULL,
-  revoked_at TEXT
+  revoked_at TEXT,
+  revoked_reason TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_licenses_user ON licenses(user_id);
@@ -78,6 +79,15 @@ CREATE TABLE IF NOT EXISTS revoked_keys (
   reason TEXT
 );
 `);
+
+/*
+ * A revoked licence keeps why it was revoked. `reissue` marks an admin swap where
+ * the replacement key is not activated yet, so the old seats stay enforced until
+ * the new key takes effect. Added in place so an existing database needs no migration.
+ */
+if (!db.prepare('PRAGMA table_info(licenses)').all().some((c) => c.name === 'revoked_reason')) {
+  db.exec('ALTER TABLE licenses ADD COLUMN revoked_reason TEXT');
+}
 
 /* ---------- keys ---------- */
 
@@ -178,13 +188,31 @@ export function licenceSeatsFor(userId) {
 /** The live licence's seats, or null when the account is effectively free. */
 export function paidSeatsFor(userId) {
   const licence = currentLicense(userId);
-  if (!licence) return null;
-  if (licence.expires_at && licence.expires_at <= NOW()) return null;
-  return licence.seats;
+  if (licence) {
+    if (licence.expires_at && licence.expires_at <= NOW()) return null;
+    return licence.seats;
+  }
+  // An admin reissue revoked the old licence before the replacement key is
+  // activated. Keep the old seats until then, so extra devices stay signed in.
+  const last = latestLicense(userId);
+  if (!last || last.revoked_reason !== 'reissue') return null;
+  if (last.expires_at && last.expires_at <= NOW()) return null;
+  return last.seats;
+}
+
+/* The admin replaced the key and the new one is not activated yet. */
+function reissueNoticeFor(userId) {
+  const last = latestLicense(userId);
+  if (!last || last.revoked_reason !== 'reissue') return null;
+  if (last.expires_at && last.expires_at <= NOW()) return null;
+  return { at: last.revoked_at, seats: last.seats, expiresAt: last.expires_at };
 }
 
 const currentLicense = (userId) => db.prepare(`SELECT * FROM licenses WHERE user_id = ? AND revoked_at IS NULL
   ORDER BY activated_at DESC LIMIT 1`).get(userId) ?? null;
+
+const latestLicense = (userId) => db.prepare(`SELECT * FROM licenses WHERE user_id = ?
+  ORDER BY activated_at DESC, rowid DESC LIMIT 1`).get(userId) ?? null;
 
 /* ---------- local mode adoption ---------- */
 
@@ -357,6 +385,7 @@ export function accountSnapshot(userId) {
     devices: devices.map(publicDevice),
     adoption: adoptionFor(userId),
     seatNotice: seatNoticeFor(userId),
+    reissueNotice: reissueNoticeFor(userId),
     checkoutUrl: process.env.CHECKOUT_URL || null,
   };
 }

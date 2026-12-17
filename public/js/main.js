@@ -405,6 +405,27 @@ const seatMessage = (seats) => (seats
   ? `Sign-in refused — this account allows ${seats} device${seats === 1 ? '' : 's'} and all of them are in use. Sign out a device below, then sign in again.`
   : 'Sign-in refused — every device seat is in use. Sign out a device below, then sign in again.');
 
+let lastReissueToast = null;
+
+// Shown on every Settings tab while the store's replacement key is not activated.
+function reissueBanner() {
+  const notice = account.loaded ? account.reissueNotice : null;
+  if (!notice) return '';
+  return `<div class="banner warn" style="margin-bottom:12px">
+            <div class="stack" style="gap:6px">
+              <span><b>Your licence key was replaced.</b> Your old key no longer works. Your devices are still signed in. Activate the new key from the store on the Licence tab to keep Pro.</span>
+              <div><button class="btn btn-sm" data-action="settings-tab" data-tab="license">Activate new key</button></div>
+            </div>
+          </div>`;
+}
+
+function announceReissue() {
+  const at = account.reissueNotice?.at ?? null;
+  if (!at || at === lastReissueToast) return;
+  lastReissueToast = at;
+  toast('Your licence key was replaced. Activate the new key in Settings.');
+}
+
 const deviceNames = (list) => (list || []).map((d) => d.name || 'Browser').join(', ');
 // Said the same way wherever a plan change signs devices out.
 const signedOutNote = (list) => (list && list.length
@@ -576,7 +597,7 @@ function billingPanel() {
           <div class="spread" style="margin-top:12px;gap:10px">
             <span class="small muted">${licence
               ? `${licence.expired ? 'Expired' : 'Active'} · ${licence.seats} seat${licence.seats === 1 ? '' : 's'} · ${licence.expiresAt ? `until ${esc(shortDate(licence.expiresAt))}` : 'no expiry'}`
-              : 'No licence activated.'}</span>
+              : account.reissueNotice ? 'Key replaced — activate the new key to keep Pro.' : 'No licence activated.'}</span>
             ${checkout
               ? `<a class="btn btn-sm btn-primary" href="${esc(checkout)}" target="_blank" rel="noreferrer">Open checkout</a>`
               : '<button class="btn btn-sm" data-action="settings-tab" data-tab="license">Activate a licence</button>'}
@@ -590,7 +611,9 @@ function licensePanel() {
   }
   const licence = account.license;
   const status = !licence
-    ? '<span class="small muted">No licence on this account — the Free plan covers one device.</span>'
+    ? (account.reissueNotice
+      ? '<span class="small warn">Your licence key was replaced. Activate the new key from the store to keep Pro. Your devices stay signed in until you do.</span>'
+      : '<span class="small muted">No licence on this account — the Free plan covers one device.</span>')
     : `<div class="stack" style="gap:6px">
             <div class="spread"><span class="small">Plan</span><span class="small"><b>${esc(licence.plan === 'pro' ? 'Pro' : licence.plan)}</b></span></div>
             <div class="spread"><span class="small">Seats</span><span class="small">${account.seatsUsed} of ${licence.seats} used</span></div>
@@ -608,7 +631,7 @@ function licensePanel() {
             </div>
             <span class="small muted">The key is checked on the server and stored as a hash; activating a new key replaces the old one.</span>
           </form>
-          ${status}
+          <div style="margin-top:8px">${status}</div>
           ${licence ? '<div class="spread" style="margin-top:10px"><span class="small muted">Deactivating frees the key for another account.</span><button class="btn btn-sm" data-action="deactivate-license">Deactivate</button></div>' : ''}`);
 }
 
@@ -920,6 +943,7 @@ function settingsHtml(tab = 'profile') {
           <p class="sub">${esc(appVersionLabel())} — local-first. Everything lives in a SQLite file beside the server; signing in gives those rows an owner and this browser a device.</p>
         </div>
       </header>
+      ${reissueBanner()}
       ${tabs}
       ${(panels[tab] || panels.profile)()}
     </div>
@@ -2082,6 +2106,10 @@ async function boot() {
   await loadAuth();
   // Never hand the last account's shares to a different one that signs in here.
   reconcileWeightsOwner();
+  if (auth.signedIn) {
+    try { await loadAccount(); } catch { /* Settings shows the error */ }
+    announceReissue();
+  }
   await load();
   // No fields means the reads were refused, not that every field is gone.
   if (store.fields.length) pruneSortKeys();
@@ -2096,7 +2124,14 @@ async function boot() {
   // Another device's edits land when the tab is used again, not only at load.
   const pullWhenBack = async () => {
     if (!auth.signedIn) return;
-    if (await syncNow()) {
+    const accountKey = () => JSON.stringify([
+      account.plan, account.license, account.reissueNotice, account.devices, account.seatNotice, account.seatsUsed,
+    ]);
+    const before = accountKey();
+    try { await loadAccount(); } catch { /* keep what we have */ }
+    const accountChanged = accountKey() !== before;
+    announceReissue();
+    if ((await syncNow()) || accountChanged) {
       saveRecapSnapshot();
       render();
     }

@@ -56,7 +56,9 @@ key. Pending and paid orders have an **Edit** button to fix a typo in the
 customer email or change the name or notes. On a pending order you can also
 change the seats, amount, currency and expiry. On a paid order you can change
 the seats or expiry: the old key is revoked and a new key is issued, and the
-email state clears so you can send the new key to the customer. Changing the
+email state clears so you can send the new key to the customer. Devices that
+were signed in stay signed in until the new key is activated; the new seat
+count and expiry take effect at activation. Changing the
 email also lets you send the key to a new address. The amount and currency stay
 fixed after payment; refund the order and make a new one to change them. With
 Polar connected (see below), a pending order can also get a hosted payment

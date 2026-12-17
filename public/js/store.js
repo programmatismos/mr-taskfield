@@ -305,13 +305,13 @@ export const authApi = {
 // Filled by loadAccount() when a session exists; the local build never loads it.
 export const account = {
   loaded: false, profile: null, plan: null, license: null,
-  seatsUsed: 0, usage: { fields: 0, tasks: 0 }, devices: [], adoption: null, seatNotice: null, checkoutUrl: null,
+  seatsUsed: 0, usage: { fields: 0, tasks: 0 }, devices: [], adoption: null, seatNotice: null, reissueNotice: null, checkoutUrl: null,
 };
 
 function clearAccount() {
   Object.assign(account, {
     loaded: false, profile: null, plan: null, license: null,
-    seatsUsed: 0, usage: { fields: 0, tasks: 0 }, devices: [], adoption: null, seatNotice: null, checkoutUrl: null,
+    seatsUsed: 0, usage: { fields: 0, tasks: 0 }, devices: [], adoption: null, seatNotice: null, reissueNotice: null, checkoutUrl: null,
   });
 }
 

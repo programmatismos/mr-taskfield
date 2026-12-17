@@ -273,24 +273,41 @@ CREATE TABLE IF NOT EXISTS payment_events (
    * account using it drops to free in the same transaction. enforceSeats then
    * signs out the devices the smaller plan no longer covers.
    */
-  function revokeKeyHash(hash, reason) {
+  function revokeKeyHash(hash, reason, { enforce = true } = {}) {
     const stamp = now();
     db.prepare(`INSERT INTO revoked_keys (key_hash, revoked_at, reason) VALUES (?,?,?)
       ON CONFLICT(key_hash) DO UPDATE SET revoked_at = excluded.revoked_at, reason = excluded.reason`)
       .run(hash, stamp, reason);
     const userIds = db.prepare('SELECT DISTINCT user_id FROM licenses WHERE key_hash = ? AND revoked_at IS NULL')
       .all(hash).map((r) => r.user_id);
-    db.prepare('UPDATE licenses SET revoked_at = ? WHERE key_hash = ? AND revoked_at IS NULL').run(stamp, hash);
-    for (const userId of userIds) enforceSeats(userId);
+    db.prepare('UPDATE licenses SET revoked_at = ?, revoked_reason = ? WHERE key_hash = ? AND revoked_at IS NULL')
+      .run(stamp, reason, hash);
+    if (enforce) for (const userId of userIds) enforceSeats(userId);
   }
 
-  function revokeLicenceRow(licenceId, reason) {
+  function revokeLicenceRow(licenceId, reason, opts = {}) {
     const licence = db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(licenceId);
     if (!licence) return;
     if (!licence.revoked_at) {
       db.prepare('UPDATE admin_licences SET revoked_at = ?, revoked_reason = ? WHERE id = ?').run(now(), reason, licenceId);
     }
-    revokeKeyHash(sha(keyForLicence(licence)), reason);
+    revokeKeyHash(sha(keyForLicence(licence)), reason, opts);
+  }
+
+  // A reissue revoked the old key and holds its seats and notice until the new key
+  // activates. When the order ends without that activation, clear the hold so the
+  // account drops back to Free. Returns the accounts whose hold was cleared.
+  function clearReissueHolds(orderId, reason) {
+    if (!orderId) return [];
+    const users = new Set();
+    for (const row of db.prepare('SELECT * FROM admin_licences WHERE order_id = ?').all(orderId)) {
+      const hash = sha(keyForLicence(row));
+      for (const r of db.prepare("SELECT user_id FROM licenses WHERE key_hash = ? AND revoked_reason = 'reissue'").all(hash)) {
+        users.add(r.user_id);
+      }
+      db.prepare("UPDATE licenses SET revoked_reason = ? WHERE key_hash = ? AND revoked_reason = 'reissue'").run(reason, hash);
+    }
+    return [...users];
   }
 
   /* ---------- orders ---------- */
@@ -374,6 +391,9 @@ CREATE TABLE IF NOT EXISTS payment_events (
       const stamp = now();
       db.prepare(`UPDATE admin_orders SET status = 'refunded', refunded_at = ?, updated_at = ? WHERE id = ?`).run(stamp, stamp, id);
       if (order.licence_id) revokeLicenceRow(order.licence_id, 'refund');
+      // A reissued order can be refunded before the new key is activated. Clear
+      // the old activation's reissue hold, so the account drops back to Free.
+      for (const userId of clearReissueHolds(id, 'refund')) enforceSeats(userId);
     });
   }
 
@@ -447,7 +467,9 @@ CREATE TABLE IF NOT EXISTS payment_events (
         // Any change to the key or the address clears the old email state and the
         // Resend idempotency key, so the key can be sent again.
         if (reissue) {
-          if (order.licence_id) revokeLicenceRow(order.licence_id, 'reissue');
+          // No seat check until the replacement key is activated: the old seats
+          // stay in force meanwhile, so extra devices are not signed out.
+          if (order.licence_id) revokeLicenceRow(order.licence_id, 'reissue', { enforce: false });
           const licence = insertLicence({ customer_email: newEmail, seats: newSeats, expires_at: newExpires, order_id: order.id });
           licenceId = licence.id;
           sets.push('licence_id = ?', 'seats = ?', 'expires_at = ?');
@@ -706,6 +728,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
       provider_order_id = COALESCE(?, provider_order_id), refunded_at = ?, updated_at = ? WHERE id = ?`)
       .run(data?.id ? String(data.id) : null, stamp, stamp, order.id);
     if (order.licence_id) revokeLicenceRow(order.licence_id, 'refund');
+    for (const userId of clearReissueHolds(order.id, 'refund')) enforceSeats(userId);
   }
 
   function webhookKeys(secret) {
@@ -944,7 +967,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
       const licence = db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(id);
       if (!licence) throw new HttpError(404, 'No such licence');
       if (licence.revoked_at) throw new HttpError(400, 'This licence is already revoked');
+      // Revoking an unactivated replacement key ends the reissue, so the old
+      // activation no longer holds the seats or shows the notice.
+      const pending = clearReissueHolds(licence.order_id, 'admin');
       revokeLicenceRow(id, 'admin');
+      for (const userId of pending) enforceSeats(userId);
     });
   }
 
