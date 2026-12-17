@@ -273,15 +273,20 @@ CREATE TABLE IF NOT EXISTS payment_events (
    * account using it drops to free in the same transaction. enforceSeats then
    * signs out the devices the smaller plan no longer covers.
    */
-  function revokeKeyHash(hash, reason, { enforce = true } = {}) {
+  function revokeKeyHash(hash, reason, { enforce = true, reissueSeats = null } = {}) {
     const stamp = now();
     db.prepare(`INSERT INTO revoked_keys (key_hash, revoked_at, reason) VALUES (?,?,?)
       ON CONFLICT(key_hash) DO UPDATE SET revoked_at = excluded.revoked_at, reason = excluded.reason`)
       .run(hash, stamp, reason);
     const userIds = db.prepare('SELECT DISTINCT user_id FROM licenses WHERE key_hash = ? AND revoked_at IS NULL')
       .all(hash).map((r) => r.user_id);
-    db.prepare('UPDATE licenses SET revoked_at = ?, revoked_reason = ? WHERE key_hash = ? AND revoked_at IS NULL')
-      .run(stamp, reason, hash);
+    if (reissueSeats === null) {
+      db.prepare('UPDATE licenses SET revoked_at = ?, revoked_reason = ? WHERE key_hash = ? AND revoked_at IS NULL')
+        .run(stamp, reason, hash);
+    } else {
+      db.prepare('UPDATE licenses SET revoked_at = ?, revoked_reason = ?, reissue_seats = ? WHERE key_hash = ? AND revoked_at IS NULL')
+        .run(stamp, reason, reissueSeats, hash);
+    }
     if (enforce) for (const userId of userIds) enforceSeats(userId);
   }
 
@@ -305,7 +310,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
       for (const r of db.prepare("SELECT user_id FROM licenses WHERE key_hash = ? AND revoked_reason = 'reissue'").all(hash)) {
         users.add(r.user_id);
       }
-      db.prepare("UPDATE licenses SET revoked_reason = ? WHERE key_hash = ? AND revoked_reason = 'reissue'").run(reason, hash);
+      db.prepare("UPDATE licenses SET revoked_reason = ?, reissue_seats = NULL WHERE key_hash = ? AND revoked_reason = 'reissue'").run(reason, hash);
     }
     return [...users];
   }
@@ -318,7 +323,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
     return order;
   }
 
-  function shapeOrder(o, licence) {
+  function shapeOrder(o, licence, reissueHold = null) {
     return {
       id: o.id,
       customerEmail: o.customer_email,
@@ -342,6 +347,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
       emailSentAt: o.email_sent_at ?? null,
       emailError: o.email_error ?? null,
       licence: licence ?? null,
+      reissueHold: reissueHold ?? null,
     };
   }
 
@@ -401,6 +407,22 @@ CREATE TABLE IF NOT EXISTS payment_events (
     const order = getOrder(id);
     if (order.status !== 'pending') throw new HttpError(400, 'Only a pending order can be cancelled. Refund a paid order instead.');
     db.prepare("UPDATE admin_orders SET status = 'cancelled', updated_at = ? WHERE id = ?").run(now(), id);
+  }
+
+  // End the old key's seat hold without refunding the order or revoking the
+  // replacement key. The account drops to Free and extra devices are signed out;
+  // the replacement key stays valid and can still be activated later.
+  function endReissueHold(id) {
+    return tx(() => {
+      const order = getOrder(id);
+      if (order.status !== 'paid') {
+        throw new HttpError(400, `This order is ${order.status}; only a paid order can have a replacement-key hold`);
+      }
+      const users = clearReissueHolds(id, 'hold_ended');
+      if (!users.length) throw new HttpError(400, 'This order has no pending replacement-key hold to end');
+      for (const userId of users) enforceSeats(userId);
+      return { accounts: users.length };
+    });
   }
 
   // Fix a typo or change details on a pending or paid order. Changing the seats
@@ -469,7 +491,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
         if (reissue) {
           // No seat check until the replacement key is activated: the old seats
           // stay in force meanwhile, so extra devices are not signed out.
-          if (order.licence_id) revokeLicenceRow(order.licence_id, 'reissue', { enforce: false });
+          if (order.licence_id) revokeLicenceRow(order.licence_id, 'reissue', { enforce: false, reissueSeats: newSeats });
           const licence = insertLicence({ customer_email: newEmail, seats: newSeats, expires_at: newExpires, order_id: order.id });
           licenceId = licence.id;
           sets.push('licence_id = ?', 'seats = ?', 'expires_at = ?');
@@ -988,11 +1010,40 @@ CREATE TABLE IF NOT EXISTS payment_events (
 
   /* ---------- reads ---------- */
 
+  // An old key activation still holding seats while its replacement key waits to be
+  // activated. The hold counts only while that old row is still the account's newest
+  // licence and has not expired, the same rule the customer's account uses.
+  function reissueHoldForOrder(orderId) {
+    const licences = db.prepare('SELECT * FROM admin_licences WHERE order_id = ?').all(orderId);
+    if (!licences.length) return null;
+    const hashes = licences.map((l) => sha(keyForLicence(l)));
+    const marks = hashes.map(() => '?').join(',');
+    const held = db.prepare(`SELECT user_id, key_hash, seats, expires_at FROM licenses
+      WHERE key_hash IN (${marks}) AND revoked_reason = 'reissue'`).all(...hashes);
+    if (!held.length) return null;
+    const stamp = now();
+    const users = new Map();
+    for (const row of held) {
+      if (row.expires_at && row.expires_at <= stamp) continue;
+      const latest = db.prepare(`SELECT key_hash FROM licenses WHERE user_id = ?
+        ORDER BY activated_at DESC, rowid DESC LIMIT 1`).get(row.user_id);
+      if (latest?.key_hash === row.key_hash) users.set(row.user_id, row);
+    }
+    if (!users.size) return null;
+    let seats = 0;
+    let devices = 0;
+    for (const [userId, row] of users) {
+      seats += row.seats;
+      devices += db.prepare('SELECT COUNT(*) AS c FROM devices WHERE user_id = ? AND revoked_at IS NULL').get(userId).c;
+    }
+    return { accounts: users.size, seats, devices };
+  }
+
   function overview() {
     const licences = db.prepare('SELECT * FROM admin_licences ORDER BY created_at DESC').all().map(publicLicence);
     const byId = new Map(licences.map((l) => [l.id, l]));
     const orders = db.prepare('SELECT * FROM admin_orders ORDER BY created_at DESC').all()
-      .map((o) => shapeOrder(o, o.licence_id ? (byId.get(o.licence_id) ?? null) : null));
+      .map((o) => shapeOrder(o, o.licence_id ? (byId.get(o.licence_id) ?? null) : null, reissueHoldForOrder(o.id)));
 
     const stamp = now();
     const accounts = db.prepare(`SELECT u.id, u.email, u.display_name, u.created_at, u.last_seen_at,
@@ -1035,6 +1086,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
       unpaid: pendingLinks.filter((o) => !o.checkoutAt || o.checkoutAt <= recentCutoff).reverse(),
       unpaidRecent: pendingLinks.filter((o) => o.checkoutAt && o.checkoutAt > recentCutoff).length,
       emailFailed: emailOn() ? orders.filter((o) => o.status === 'paid' && o.emailError) : [],
+      replacementPending: orders.filter((o) => o.reissueHold),
     };
 
     return {
@@ -1125,6 +1177,11 @@ CREATE TABLE IF NOT EXISTS payment_events (
       if (m[2] === 'refund') refundOrder(id);
       if (m[2] === 'cancel') cancelOrder(id);
       return send(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && (m = /^\/api\/orders\/([^/]+)\/end-hold$/.exec(rest))) {
+      const result = endReissueHold(decodeURIComponent(m[1]));
+      return send(res, 200, { ok: true, ...result });
     }
 
     if (rest === '/api/licences' && method === 'POST') {

@@ -58,7 +58,13 @@ change the seats, amount, currency and expiry. On a paid order you can change
 the seats or expiry: the old key is revoked and a new key is issued, and the
 email state clears so you can send the new key to the customer. Devices that
 were signed in stay signed in until the new key is activated; the new seat
-count and expiry take effect at activation. Changing the
+count and expiry take effect at activation. If the new key has fewer seats, the
+replacement-key banner and Licence tab tell the customer how many signed-in
+devices activating it will sign out. Until the replacement key is activated,
+the Orders tab marks the order as **Replacement pending** and shows that the old
+key still holds seats. Its **End hold** button drops the account to Free and
+signs out extra devices without a refund; the replacement key stays valid and
+the order stays paid. Changing the
 email also lets you send the key to a new address. The amount and currency stay
 fixed after payment; refund the order and make a new one to change them. With
 Polar connected (see below), a pending order can also get a hosted payment

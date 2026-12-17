@@ -87,8 +87,9 @@ function loginView() {
 function attentionView(data) {
   const unpaid = data.attention?.unpaid ?? [];
   const failed = data.attention?.emailFailed ?? [];
+  const holds = data.attention?.replacementPending ?? [];
   const recent = data.attention?.unpaidRecent ?? 0;
-  if (!unpaid.length && !failed.length) return '';
+  if (!unpaid.length && !failed.length && !holds.length) return '';
   const unpaidList = unpaid.length
     ? `<h3>Payment link not paid yet (${unpaid.length})</h3>
       <ul class="attention-list">${unpaid.map((o) => `<li>
@@ -103,11 +104,19 @@ function attentionView(data) {
         <button type="button" class="small" data-action="email-order" data-id="${esc(o.id)}">${o.emailSentAt ? 'Resend key' : 'Email key'}</button>
       </li>`).join('')}</ul>`
     : '';
+  const holdList = holds.length
+    ? `<h3>Replacement key not activated (${holds.length})</h3>
+      <ul class="attention-list">${holds.map((o) => `<li>
+        <span><strong>${esc(o.customerEmail)}</strong> · old key holds ${esc(o.reissueHold.seats)} seat${o.reissueHold.seats === 1 ? '' : 's'}${o.reissueHold.devices ? ` · ${esc(o.reissueHold.devices)} device${o.reissueHold.devices === 1 ? '' : 's'} signed in` : ''} · new key ${esc(o.seats)} seat${o.seats === 1 ? '' : 's'}</span>
+        <button type="button" class="small" data-action="end-hold" data-id="${esc(o.id)}">End hold</button>
+      </li>`).join('')}</ul>`
+    : '';
   const recentNote = recent
     ? `<p class="muted small attention-recent">${recent === 1 ? '1 new payment link was' : `${recent} new payment links were`} made in the last 10 minutes. ${recent === 1 ? 'It shows' : 'They show'} here after 10 minutes if still unpaid.</p>`
     : '';
   return `<div class="card attention">
       <h2>Needs attention</h2>
+      ${holdList}
       ${unpaidList}
       ${failedList}
       ${recentNote}
@@ -145,14 +154,17 @@ function ordersView(data) {
   const emailOn = Boolean(data.payments?.email);
   const f = state.filters.orders;
   const q = f.q.trim().toLowerCase();
-  const orderMatches = (o) => (f.status === 'all' || o.status === f.status)
+  const orderMatches = (o) => (f.status === 'all'
+    || (f.status === 'reissue_hold' ? !!o.reissueHold : o.status === f.status))
     && (!q || haystack([o.customerEmail, o.customerName, o.notes, o.currency, o.status,
-      money(o.amountCents, o.currency), o.providerOrderId, o.checkoutId, o.licence?.key]).includes(q));
+      money(o.amountCents, o.currency), o.providerOrderId, o.checkoutId, o.licence?.key,
+      o.reissueHold ? 'replacement pending hold' : '']).includes(q));
   const shownOrders = data.orders.filter(orderMatches);
   const orderStatuses = ['pending', 'paid', 'refunded', 'cancelled'];
   const orderOptions = [
     ['all', 'All statuses', data.orders.length],
     ...orderStatuses.map((s) => [s, cap(s), data.orders.filter((o) => o.status === s).length]),
+    ['reissue_hold', 'Replacement pending', data.orders.filter((o) => o.reissueHold).length],
   ];
   const rows = shownOrders.map((o) => {
     let actions = '<span class="muted">—</span>';
@@ -172,6 +184,9 @@ function ordersView(data) {
       if (emailOn && o.licence && o.licence.status === 'active') {
         actions += `<button type="button" class="small" data-action="email-order" data-id="${esc(o.id)}">${o.emailSentAt ? 'Resend key' : 'Email key'}</button>`;
       }
+      if (o.reissueHold) {
+        actions += `<button type="button" class="small" data-action="end-hold" data-id="${esc(o.id)}">End hold</button>`;
+      }
       actions += `<button type="button" class="small" data-action="edit-order" data-id="${esc(o.id)}">Edit</button>`;
     }
     let emailNote = '';
@@ -186,7 +201,7 @@ function ordersView(data) {
       <td class="num">${esc(o.seats)}</td>
       <td class="num">${esc(money(o.amountCents, o.currency))}</td>
       <td>${esc(fmtDate(o.expiresAt))}</td>
-      <td>${badge(o.status)}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small status-note">via Polar</span>' : ''}${emailNote}</td>
+      <td>${badge(o.status)}${o.reissueHold ? `<br><span class="badge pending">Replacement pending</span><br><span class="muted small status-note">Old key holds ${esc(o.reissueHold.seats)} seat${o.reissueHold.seats === 1 ? '' : 's'}</span>` : ''}${o.provider === 'polar' && o.status !== 'pending' ? '<br><span class="muted small status-note">via Polar</span>' : ''}${emailNote}</td>
       <td class="key-cell">${keyCell(o.licence)}</td>
       <td class="actions-cell"><div class="cell-actions">${actions}</div></td>
     </tr>`;
@@ -226,6 +241,7 @@ function licencesView(data) {
     ['all', 'All statuses', data.licences.length],
     ...[...known, ...extras].map((s) => [s, cap(s), data.licences.filter((l) => l.status === s).length]),
   ];
+  const heldLicenceIds = new Set(data.orders.filter((o) => o.reissueHold && o.licenceId).map((o) => o.licenceId));
   const rows = shownLicences.map((l) => {
     const actions = l.status === 'active'
       ? `<button type="button" class="danger small" data-action="revoke-licence" data-id="${esc(l.id)}">Revoke key</button>`
@@ -235,7 +251,7 @@ function licencesView(data) {
       <td>${esc(l.customerEmail)}</td>
       <td class="num">${esc(l.seats)}</td>
       <td>${esc(fmtDate(l.expiresAt))}</td>
-      <td>${badge(l.status)}</td>
+      <td>${badge(l.status)}${heldLicenceIds.has(l.id) ? '<br><span class="muted small status-note">Old key holds seats</span>' : ''}</td>
       <td class="key-cell">${keyCell(l)}</td>
       <td>${l.activatedBy ? esc(l.activatedBy) : '<span class="muted">Not activated</span>'}</td>
       <td class="actions-cell">${actions}</td>
@@ -439,6 +455,9 @@ document.addEventListener('click', (event) => {
   } else if (action === 'refund-order') {
     if (!confirm('Refund this order and revoke its licence key? The customer loses the licence at once.')) return;
     run(async () => { await api(`orders/${enc}/refund`, { method: 'POST', body: {} }); }, 'Order refunded. Licence key revoked.');
+  } else if (action === 'end-hold') {
+    if (!confirm("End the old key's hold? The account drops to Free at once and extra devices are signed out. The replacement key stays valid and the order stays paid.")) return;
+    run(async () => { await api(`orders/${enc}/end-hold`, { method: 'POST', body: {} }); }, 'Hold ended. The account dropped to Free; the replacement key can still be activated.');
   } else if (action === 'revoke-licence') {
     if (!confirm('Revoke this licence key? The customer cannot activate it again.')) return;
     run(async () => { await api(`licences/${enc}/revoke`, { method: 'POST', body: {} }); }, 'Licence key revoked.');
