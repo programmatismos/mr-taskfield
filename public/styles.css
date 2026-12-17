@@ -111,6 +111,7 @@ a { color: inherit; }
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   height: 34px; padding: 0 12px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--surface); font-weight: 550;
+  white-space: nowrap; flex-shrink: 0;
 }
 .btn:hover { background: var(--surface-alt); }
 .btn-primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
