@@ -18,7 +18,7 @@ import {
   startForm, taskFormHtml, bindForm, form, formIsDirty, saveForm, confirmDiscard,
 } from './task-form.js';
 import { openPalette } from './palette.js';
-import { syncNow, sync, syncSummary, plainSyncProblem } from './sync.js';
+import { syncNow, sync, syncSummary, clearSyncNotices } from './sync.js';
 import { initTheme, applyTheme } from './theme.js';
 import { initReminders, openRemindersPanel } from './reminders.js';
 import { reissueSignOutText, reissueBanner as reissueBannerHtml, reissueLicenceStatus } from './reissue.js';
@@ -499,10 +499,6 @@ function profilePanel() {
 }
 
 function syncPanel() {
-  const syncTime = sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleString() : null;
-  const problem = sync.status === 'error'
-    ? `<div class="small warn" style="margin-top:8px"><b>This device has not synced${syncTime ? ` since ${esc(syncTime)}` : ' yet'}.</b> ${esc(plainSyncProblem(sync.error))}</div>`
-    : '';
   const waitingCount = sync.queued || sync.waiting.length;
   const waiting = sync.status !== 'syncing' && waitingCount
     ? `<div class="small warn" style="margin-top:8px"><b>${waitingCount} change${waitingCount === 1 ? '' : 's'} waiting to send from this device.</b> ${esc(sync.waiting.length ? sync.waiting.map((w) => w.label).join(', ') : 'These changes stay on this device until sync works.')}</div>`
@@ -517,7 +513,7 @@ function syncPanel() {
             <div class="spread" style="gap:10px">
               <span class="small ${sync.status === 'error' ? 'warn' : 'muted'}">${esc(syncSummary())}</span>
               ${auth.signedIn ? '<button class="btn btn-sm" data-action="sync-now">Sync now</button>' : ''}
-            </div>${problem}${waiting}${rejected}${conflicts}`);
+            </div>${waiting}${rejected}${conflicts}`);
   const notice = seatRefusal === null ? '' : `<div class="small warn" style="margin-bottom:8px">${esc(seatMessage(seatRefusal))}</div>`;
   if (!auth.signedIn) {
     return syncCard + (notice
@@ -1023,7 +1019,7 @@ document.addEventListener('click', async (ev) => {
       const changed = await syncNow();
       render();
       toast(sync.status === 'error'
-        ? plainSyncProblem(sync.error)
+        ? (sync.error || 'The server could not finish the sync. Try Sync now.')
         : sync.lastConflicts.length ? 'Synced, but another device won a conflict' : changed ? 'Synced' : 'Already up to date');
       break;
     }
@@ -1181,6 +1177,7 @@ document.addEventListener('click', async (ev) => {
       try {
         await authApi.signOut();
         await loadAuth();
+        clearSyncNotices();
         accountApi.reset();
         keysApi.reset();
         agentTokensApi.reset();

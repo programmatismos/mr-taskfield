@@ -25,7 +25,7 @@ globalThis.document = {
 };
 
 const { auth, store } = await import('../public/js/store.js');
-const { sync, syncNow, queueRow, queuedRows, syncSummary, plainSyncProblem } = await import('../public/js/sync.js');
+const { sync, syncNow, queueRow, queuedRows, syncSummary, plainSyncProblem, clearSyncNotices, syncTimeText } = await import('../public/js/sync.js');
 
 const originalFetch = globalThis.fetch;
 const signIn = (id, deviceId) => Object.assign(auth, {
@@ -47,6 +47,8 @@ test('waiting changes are named and a network failure is shown in plain words', 
 
     await syncNow();
     assert.equal(sync.status, 'error');
+    assert.match(sync.error, /could not reach the server/, 'a raw fetch error must not be stored');
+    assert.doesNotMatch(sync.error, /Failed to fetch/);
     assert.match(syncSummary(), /This device has not synced yet\./);
     assert.match(syncSummary(), /could not reach the server/);
     assert.match(plainSyncProblem('Failed to fetch'), /Check the internet connection/);
@@ -157,6 +159,97 @@ test('a conflict names the winning device and a later failure shows the last syn
     assert.equal(sync.status, 'error');
     assert.match(syncSummary(), /This device has not synced since /);
     assert.ok(sync.lastSyncedAt, 'the last successful sync time is kept');
+    assert.ok(syncSummary().includes(syncTimeText(sync.lastSyncedAt)), 'the Sync card uses one time format');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('old conflict and reject notices clear on user switch and sign-out', async () => {
+  memory.clear();
+  store.tasks = [];
+  Object.assign(sync, {
+    status: 'idle', cursor: 0, queued: 0, waiting: [],
+    lastSyncedAt: null, error: null, lastRejected: [], lastConflicts: [],
+  });
+  signIn('usr-notice-1', 'dev-notice-1');
+  queueRow({ entity: 'task', id: 'tsk-notice', title: 'Bad change', baseRev: 1 });
+
+  globalThis.fetch = async (url) => {
+    if (url === '/api/sync/push') {
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          applied: [],
+          conflicts: [{ entity: 'task', id: 'tsk-notice', current: null, winner: null }],
+          rejected: [{ entity: 'task', id: 'tsk-notice-2', reason: 'The field was deleted on the server.' }],
+        }),
+      };
+    }
+    if (String(url).startsWith('/api/sync/pull')) {
+      return { status: 200, ok: true, json: async () => ({ cursor: 1, hasMore: false, fields: [], tasks: [] }) };
+    }
+    return { status: 200, ok: true, json: async () => ({ ok: true }) };
+  };
+  try {
+    await syncNow();
+    assert.equal(sync.lastConflicts.length, 1);
+    assert.equal(sync.lastRejected.length, 1);
+
+    // A different user signs in on the same tab: no notice from the old user remains.
+    signIn('usr-notice-2', 'dev-notice-2');
+    await syncNow();
+    assert.equal(sync.lastConflicts.length, 0);
+    assert.equal(sync.lastRejected.length, 0);
+
+    // Create a notice again, then sign out.
+    queueRow({ entity: 'task', id: 'tsk-notice-3', title: 'Bad change 2', baseRev: 1 });
+    await syncNow();
+    assert.equal(sync.lastConflicts.length, 1);
+    assert.equal(sync.lastRejected.length, 1);
+    Object.assign(auth, { signedIn: false, user: null, device: null });
+    clearSyncNotices();
+    assert.equal(sync.lastConflicts.length, 0);
+    assert.equal(sync.lastRejected.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a reject notice clears when the outbox is empty', async () => {
+  memory.clear();
+  store.tasks = [];
+  Object.assign(sync, {
+    status: 'idle', cursor: 0, queued: 0, waiting: [],
+    lastSyncedAt: null, error: null, lastRejected: [], lastConflicts: [],
+  });
+  signIn('usr-reject-1', 'dev-reject-1');
+  queueRow({ entity: 'task', id: 'tsk-reject', title: 'Refused change', baseRev: 1 });
+
+  let push = 0;
+  globalThis.fetch = async (url) => {
+    if (url === '/api/sync/push' && push === 0) {
+      push += 1;
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          applied: [], conflicts: [],
+          rejected: [{ entity: 'task', id: 'tsk-reject', reason: 'The field was deleted on the server.' }],
+        }),
+      };
+    }
+    if (String(url).startsWith('/api/sync/pull')) {
+      return { status: 200, ok: true, json: async () => ({ cursor: 2, hasMore: false, fields: [], tasks: [] }) };
+    }
+    return { status: 200, ok: true, json: async () => ({ ok: true }) };
+  };
+  try {
+    await syncNow();
+    assert.equal(sync.lastRejected.length, 1);
+    await syncNow();
+    assert.equal(sync.lastRejected.length, 0, 'the old reject notice must clear once the outbox is empty');
   } finally {
     globalThis.fetch = originalFetch;
   }

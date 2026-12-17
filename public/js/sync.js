@@ -15,6 +15,24 @@ export const sync = {
   lastSyncedAt: null, error: null, lastRejected: [], lastConflicts: [],
 };
 
+// The account the notices in `sync` belong to. A different user starts clean.
+let stateUserId = null;
+
+function useSyncUser(userId) {
+  if (stateUserId === userId) return;
+  stateUserId = userId;
+  Object.assign(sync, { error: null, lastRejected: [], lastConflicts: [] });
+}
+
+/** Drops notices for the signed-out user before the next account loads. */
+export function clearSyncNotices() {
+  stateUserId = null;
+  Object.assign(sync, {
+    status: 'local', cursor: 0, queued: 0, waiting: [],
+    lastSyncedAt: null, error: null, lastRejected: [], lastConflicts: [],
+  });
+}
+
 const cursorKey = (userId) => `fields.sync.cursor.${userId}`;
 const deviceKey = (userId) => `fields.sync.device.${userId}`;
 const outboxKey = (userId) => `fields.sync.outbox.${userId}`;
@@ -118,6 +136,7 @@ async function flushOutbox(userId) {
   if (!rows.length) {
     sync.queued = 0;
     sync.waiting = [];
+    sync.lastRejected = [];
     return false;
   }
   const byKey = new Map(rows.map((r) => [`${r.entity}:${r.id}`, r]));
@@ -186,15 +205,14 @@ let running = false;
 
 export async function syncNow() {
   if (!auth.signedIn || !auth.user) {
-    Object.assign(sync, {
-      status: 'local', error: null, queued: 0, waiting: [], lastSyncedAt: null, lastRejected: [], lastConflicts: [],
-    });
+    clearSyncNotices();
     return false;
   }
   // One pass at a time: focus and the button must not interleave their pages.
   if (running) return false;
   running = true;
   try {
+    useSyncUser(auth.user.id);
     return await runSync(auth.user.id);
   } finally {
     running = false;
@@ -220,7 +238,7 @@ async function runSync(userId) {
     for (let page = 0; page < 20; page += 1) {
       const res = await fetch(`/api/sync/pull?cursor=${cursor}&limit=200`);
       if (res.status === 401) {
-        Object.assign(sync, { status: 'local', error: null, queued: 0, waiting: [] });
+        clearSyncNotices();
         return changed;
       }
       const payload = await res.json().catch(() => ({}));
@@ -251,7 +269,7 @@ async function runSync(userId) {
   } catch (err) {
     rest = readOutbox(userId);
     Object.assign(sync, {
-      status: 'error', cursor, queued: rest.length, waiting: describeWaiting(rest), error: err.message,
+      status: 'error', cursor, queued: rest.length, waiting: describeWaiting(rest), error: plainSyncProblem(err.message),
     });
   }
   return changed;
@@ -269,16 +287,21 @@ export function plainSyncProblem(error) {
   return 'The server could not finish the sync. Try Sync now.';
 }
 
+/** The one time format used in sync messages. */
+export function syncTimeText(value) {
+  return value ? new Date(value).toLocaleString() : null;
+}
+
 /** One line for the Settings card. */
 export function syncSummary() {
   if (!auth.signedIn) return 'Local mode — this browser has no session, so there is nothing to sync.';
-  const when = sync.lastSyncedAt ? new Date(sync.lastSyncedAt).toLocaleTimeString() : null;
+  const when = syncTimeText(sync.lastSyncedAt);
   const changes = (n) => `${n} change${n === 1 ? '' : 's'}`;
   if (sync.status === 'syncing') {
     return sync.queued ? `Sending ${changes(sync.queued)} from this device, then checking for updates…` : 'Checking for updates…';
   }
   if (sync.status === 'error') {
-    return `${when ? `This device has not synced since ${when}.` : 'This device has not synced yet.'} ${plainSyncProblem(sync.error)}`;
+    return `${when ? `This device has not synced since ${when}.` : 'This device has not synced yet.'} ${sync.error || 'The server could not finish the sync. Try Sync now.'}`;
   }
   if (sync.status === 'synced') {
     if (sync.queued) {
