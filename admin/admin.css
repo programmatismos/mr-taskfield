@@ -129,6 +129,7 @@ button.small { height: 26px; padding: 0 8px; font-size: 12px; }
 .attention-list li > span:first-child { min-width: 0; }
 .attn-error { display: inline-block; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .attention-recent { margin: 10px 0 0; }
+.nowrap { white-space: nowrap; }
 
 .filters {
   display: flex;

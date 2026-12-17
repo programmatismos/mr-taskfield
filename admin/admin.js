@@ -115,7 +115,7 @@ function attentionView(data) {
   const expiringList = expiring.length
     ? `<h3>Licences expiring soon (${expiring.length})</h3>
       <ul class="attention-list">${expiring.map((l) => `<li>
-        <span><strong>${esc(l.customerEmail)}</strong> · ${esc(l.seats)} seat${l.seats === 1 ? '' : 's'} · expires ${esc(fmtDate(l.expiresAt))}</span>
+        <span><strong>${esc(l.customerEmail)}</strong> · ${esc(l.seats)} seat${l.seats === 1 ? '' : 's'} · <span class="nowrap">expires ${esc(fmtDate(l.expiresAt))}</span></span>
       </li>`).join('')}</ul>`
     : '';
   const recentNote = recent
