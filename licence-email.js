@@ -8,6 +8,45 @@ const sha = (value) => createHash('sha256').update(value).digest('hex');
 const EMAIL_WINDOW_MS = 10 * 60 * 1000;
 const EMAIL_MAX = 5;
 
+let recoveryKeysReady = false;
+function ensureRecoveryKeys() {
+  if (recoveryKeysReady) return;
+  db.exec(`CREATE TABLE IF NOT EXISTS licence_recovery_keys (
+    user_id TEXT NOT NULL,
+    licence_id TEXT NOT NULL,
+    expires_at TEXT,
+    claim_key TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, licence_id)
+  )`);
+  recoveryKeysReady = true;
+}
+
+/*
+ * The same licence keeps one Resend idempotency key until a send gets a clear
+ * answer. A retry after a timeout then asks Resend to drop the duplicate.
+ */
+function recoveryIdempotencyKey(userId, licence) {
+  ensureRecoveryKeys();
+  const expiry = licence.expiresAt ?? null;
+  const row = db.prepare('SELECT * FROM licence_recovery_keys WHERE user_id = ? AND licence_id = ?')
+    .get(userId, licence.licenceId);
+  if (row && (row.expires_at ?? null) === expiry) return row.claim_key;
+  const claimKey = `licence-recovery/${userId}/${licence.licenceId}/${randomUUID()}`;
+  db.prepare(`INSERT INTO licence_recovery_keys (user_id, licence_id, expires_at, claim_key, updated_at)
+    VALUES (?,?,?,?,?)
+    ON CONFLICT(user_id, licence_id) DO UPDATE SET
+      expires_at = excluded.expires_at, claim_key = excluded.claim_key, updated_at = excluded.updated_at`)
+    .run(userId, licence.licenceId, expiry, claimKey, now());
+  return claimKey;
+}
+
+function clearRecoveryIdempotencyKey(userId, licence) {
+  ensureRecoveryKeys();
+  db.prepare('DELETE FROM licence_recovery_keys WHERE user_id = ? AND licence_id = ?')
+    .run(userId, licence.licenceId);
+}
+
 // Sends that are waiting for Resend. A revocation aborts the matching ones.
 const activeRecoverySends = new Map();
 
@@ -141,6 +180,7 @@ export async function sendLicenceRecoveryEmail(userId, emailConfig) {
   if (!licence) throw new HttpError(404, 'No active licence key to email. Activate a key first, or buy a licence.');
 
   const reservation = reserveRecoveryEmail(user.id);
+  const idempotencyKey = recoveryIdempotencyKey(user.id, licence);
   const controller = new AbortController();
   const stopTracking = trackRecoverySend(licence.keyHash, controller);
   let refunded = false;
@@ -154,6 +194,7 @@ export async function sendLicenceRecoveryEmail(userId, emailConfig) {
   try {
     // Check again just before the send starts.
     if (controller.signal.aborted || !licenceStillActive(licence)) {
+      clearRecoveryIdempotencyKey(user.id, licence);
       refund();
       throw revokedError();
     }
@@ -162,18 +203,26 @@ export async function sendLicenceRecoveryEmail(userId, emailConfig) {
         to: user.email,
         subject: 'Your Mr. TaskField licence key',
         text: recoveryEmailText(licence),
-        idempotencyKey: `licence-recovery/${user.id}/${randomUUID()}`,
+        idempotencyKey,
         signal: controller.signal,
       });
     } catch (err) {
       refund();
-      if (controller.signal.aborted || !licenceStillActive(licence)) throw revokedError();
+      if (controller.signal.aborted || !licenceStillActive(licence)) {
+        clearRecoveryIdempotencyKey(user.id, licence);
+        throw revokedError();
+      }
+      // A network error or timeout may have reached Resend, so keep the key for
+      // the retry. A clear Resend error means no email went out; start fresh.
+      if (err.reached) clearRecoveryIdempotencyKey(user.id, licence);
       throw new HttpError(502, err.message);
     }
     if (controller.signal.aborted || !licenceStillActive(licence)) {
+      clearRecoveryIdempotencyKey(user.id, licence);
       refund();
       throw revokedError();
     }
+    clearRecoveryIdempotencyKey(user.id, licence);
     return { sent: true, email: user.email };
   } finally {
     stopTracking();

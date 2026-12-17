@@ -29,6 +29,7 @@ const cookieHeader = (res, name) => res.headers.getSetCookie()
 
 async function startResend(t, { delayMs = 0 } = {}) {
   const sent = [];
+  const attempts = [];
   const control = { mode: 'ok', announce: null };
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -40,12 +41,18 @@ async function startResend(t, { delayMs = 0 } = {}) {
     if (closed) return;
     let body = null;
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* bad body */ }
+    const attempt = { method: req.method, url: req.url, headers: req.headers, body };
+    attempts.push(attempt);
+    if (control.mode === 'drop') {
+      res.destroy();
+      return;
+    }
     if (control.mode === 'fail') {
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ message: 'Mail service is busy' }));
       return;
     }
-    sent.push({ method: req.method, url: req.url, headers: req.headers, body });
+    sent.push(attempt);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ id: `email-${sent.length}` }));
   });
@@ -54,7 +61,7 @@ async function startResend(t, { delayMs = 0 } = {}) {
     server.closeAllConnections?.();
     server.close(resolve);
   }));
-  return { port: server.address().port, sent, control };
+  return { port: server.address().port, sent, attempts, control };
 }
 
 async function startServer(t, resendPort) {
@@ -295,6 +302,51 @@ test('a failed licence email does not use one of the five tries', async (t) => {
   const blocked = await requestKey();
   assert.equal(blocked.status, 429);
   assert.equal(resend.sent.length, 5);
+});
+
+test('a recovery retry after a lost response reuses the same Resend idempotency key', async (t) => {
+  const resend = await startResend(t);
+  const { base, adminBase } = await startServer(t, resend.port);
+  const admin = await adminLogin(adminBase);
+  const created = await json(await admin('/api/orders', {
+    method: 'POST',
+    body: { customerEmail: EMAIL, seats: 2, amount: 20, currency: 'USD' },
+  }), 201);
+  await json(await admin(`/api/orders/${created.order.id}/pay`, { method: 'POST', body: {} }));
+  const cookie = await signIn(base, EMAIL);
+  const requestKey = () => fetch(`${base}/api/account/license/email`, {
+    method: 'POST',
+    headers: { cookie },
+  });
+
+  // The send reaches Resend, but the answer is lost before the server sees it.
+  resend.control.mode = 'drop';
+  const lost = await requestKey();
+  assert.equal(lost.status, 502);
+  assert.match((await lost.json()).error, /Could not reach Resend/);
+  assert.equal(resend.sent.length, 0);
+  assert.equal(resend.attempts.length, 1);
+
+  resend.control.mode = 'ok';
+  const retry = await requestKey();
+  assert.equal(retry.status, 200);
+  assert.equal((await retry.json()).sent, true);
+  assert.equal(resend.attempts.length, 2);
+  assert.equal(
+    resend.attempts[1].headers['idempotency-key'],
+    resend.attempts[0].headers['idempotency-key'],
+    'the retry must reuse the key so Resend drops the duplicate',
+  );
+
+  // After a clear success, a new request may send the key again.
+  const again = await requestKey();
+  assert.equal(again.status, 200);
+  await again.json();
+  assert.equal(resend.attempts.length, 3);
+  assert.notEqual(
+    resend.attempts[2].headers['idempotency-key'],
+    resend.attempts[1].headers['idempotency-key'],
+  );
 });
 
 test('a key revoked during a slow recovery email is not emailed', async (t) => {
