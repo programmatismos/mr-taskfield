@@ -48,16 +48,30 @@ To build a Windows installer, run `npm run desktop:release`. Read
 
 The server has a private admin portal for licences and orders. It is off by
 default, has no link in the app, and is not copied into the desktop installer.
-To turn it on, set two environment variables:
+To turn it on, set the environment variables and start on port 4178. On Windows with Git Bash, add
+`MSYS_NO_PATHCONV=1` so `ADMIN_PATH` does not become a Windows path:
 
 ```bash
-export LICENSE_SECRET="the secret the app checks licence keys with"
-export ADMIN_PATH="/your-secret-path"          # 8+ characters: letters, numbers, - and _
-export ADMIN_PASSWORD="at least 12 characters"
-npm start
+MSYS_NO_PATHCONV=1 PORT=4178 \
+  LICENSE_SECRET="the secret the app checks licence keys with" \
+  ADMIN_PATH="/your-secret-path" \
+  ADMIN_PASSWORD="at least 12 characters" \
+  npm start
 ```
 
-Open `http://127.0.0.1:4178/your-secret-path/` and sign in with the password.
+`ADMIN_PATH` must be 8+ characters: letters, numbers, `-` and `_`.
+`ADMIN_PASSWORD` must be at least 12 characters.
+
+Before you start, stop any old server on port 4178. In Git Bash, find its
+process ID, then stop it:
+
+```bash
+netstat -ano | grep ':4178.*LISTENING'
+taskkill //PID <pid> //F
+```
+
+Check the log for `[admin] Admin portal is on`. Then open
+`http://127.0.0.1:4178/your-secret-path/` and sign in with the password.
 The Orders tab records orders by hand; marking an order paid issues its licence
 key. Pending and paid orders have an **Edit** button to fix a typo in the
 customer email or change the name or notes. On a pending order you can also
