@@ -330,6 +330,10 @@ const routes = [
       console.warn('[auth] Sign-in is off. Set PUBLIC_URL to the public HTTPS address.');
       throw new HttpError(503, 'Sign-in is not set up. Try again later.');
     }
+    if (!AUTH_DEV && (!emailConfig.apiKey || !emailConfig.from)) {
+      console.warn('[auth] Sign-in email is off. Set RESEND_API_KEY and MAIL_FROM.');
+      throw new HttpError(503, 'Sign-in email is not set up. Try again later.');
+    }
     let result;
     try {
       result = sendMagicLink(body.email, origin, { ip: callerIp(req) });
@@ -341,10 +345,6 @@ const routes = [
       await writeDevLink(result.user.email, result.link);
       return send(res, 200, { ok: true, devLink: result.link });
     }
-    if (!emailConfig.apiKey || !emailConfig.from) {
-      console.warn('[auth] Sign-in email is off. Set RESEND_API_KEY and MAIL_FROM.');
-      throw new HttpError(503, 'Sign-in email is not set up. Try again later.');
-    }
     try {
       await sendResendEmail(emailConfig, {
         to: result.user.email,
@@ -353,6 +353,7 @@ const routes = [
         idempotencyKey: result.idempotencyKey,
       });
     } catch (err) {
+      result.release();
       console.warn(`[auth] Sign-in email failed: ${err.message}`);
       throw new HttpError(502, 'Could not send the sign-in email. Try again shortly.');
     }

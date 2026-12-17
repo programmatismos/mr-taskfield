@@ -150,14 +150,22 @@ function spend(key, windowMs, max) {
       ON CONFLICT(key) DO UPDATE SET count = 1, window_start = excluded.window_start, updated_at = excluded.updated_at`)
       .run(key, 1, iso, iso);
     pruneLimits();
-    return { ok: true, retryAfter: 0 };
+    return { ok: true, retryAfter: 0, key, windowStart: iso };
   }
   if (row.count >= max) {
     const waitMs = new Date(row.window_start).getTime() + windowMs - stamp;
     return { ok: false, retryAfter: Math.max(1, Math.ceil(waitMs / 1000)) };
   }
   db.prepare('UPDATE auth_limits SET count = count + 1, updated_at = ? WHERE key = ?').run(iso, key);
-  return { ok: true, retryAfter: 0 };
+  return { ok: true, retryAfter: 0, key, windowStart: row.window_start };
+}
+
+// Hands back one charged attempt when the work it paid for did not happen.
+function releaseSpends(receipts) {
+  const update = db.prepare(`UPDATE auth_limits SET count = count - 1, updated_at = ?
+    WHERE key = ? AND window_start = ? AND count > 0`);
+  const stamp = now();
+  for (const { key, windowStart } of receipts) update.run(stamp, key, windowStart);
 }
 
 function pruneLimits() {
@@ -171,7 +179,11 @@ function tooMany(retryAfter, message = 'Too many sign-in links. Try again shortl
   return err;
 }
 
-/** Creates a one-time link for the address. The caller sends or stores it. */
+/**
+ * Creates a one-time link for the address. The caller sends or stores it.
+ * Call `release()` if the link cannot be sent: it removes the unsent token,
+ * puts back any live link it replaced, and hands back the rate limits.
+ */
 export function sendMagicLink(email, origin, { ip = null } = {}) {
   if (!validEmail(email)) throw new HttpError(400, 'That does not look like an email address');
   const address = normaliseEmail(email);
@@ -183,18 +195,37 @@ export function sendMagicLink(email, origin, { ip = null } = {}) {
   if (!hourly.ok) throw tooMany(hourly.retryAfter);
   const caller = spend(`caller:${ip || 'unknown'}`, CALLER_WINDOW_MS, CALLER_WINDOW_MAX);
   if (!caller.ok) throw tooMany(caller.retryAfter);
+  const receipts = [minute, hourly, caller];
 
   const user = upsertUser(address);
   const token = randomBytes(32).toString('base64url');
   const stamp = now();
+  const tokenHash = sha(token);
+  const previous = db.prepare(`SELECT token_hash, user_id, created_at, expires_at, used_at
+    FROM login_tokens WHERE user_id = ? AND used_at IS NULL`).all(user.id);
 
   // One live link per address: asking again invalidates the previous one.
   db.prepare('DELETE FROM login_tokens WHERE user_id = ? AND used_at IS NULL').run(user.id);
   db.prepare('INSERT INTO login_tokens (token_hash, user_id, created_at, expires_at) VALUES (?,?,?,?)')
-    .run(sha(token), user.id, stamp, new Date(Date.now() + TOKEN_TTL_MS).toISOString());
+    .run(tokenHash, user.id, stamp, new Date(Date.now() + TOKEN_TTL_MS).toISOString());
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    tx(() => {
+      db.prepare('DELETE FROM login_tokens WHERE token_hash = ?').run(tokenHash);
+      const restore = db.prepare(`INSERT OR IGNORE INTO login_tokens
+        (token_hash, user_id, created_at, expires_at, used_at) VALUES (?,?,?,?,?)`);
+      for (const row of previous) {
+        restore.run(row.token_hash, row.user_id, row.created_at, row.expires_at, row.used_at);
+      }
+      releaseSpends(receipts);
+    });
+  };
 
   const link = `${origin}/api/auth/verify?token=${encodeURIComponent(token)}`;
-  return { link, user, idempotencyKey: `sign-in/${user.id}/${sha(token)}` };
+  return { link, user, idempotencyKey: `sign-in/${user.id}/${tokenHash}`, release };
 }
 
 /** A short human label for the device list; no fingerprinting beyond this. */

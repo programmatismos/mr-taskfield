@@ -21,7 +21,7 @@ const freePort = () => new Promise((resolve, reject) => {
   });
 });
 
-async function startResend(t, { fail = false } = {}) {
+async function startResend(t, { fail = false, failures = 0 } = {}) {
   const attempts = [];
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -29,7 +29,7 @@ async function startResend(t, { fail = false } = {}) {
     let body = null;
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* bad body */ }
     attempts.push({ method: req.method, url: req.url, headers: req.headers, body });
-    if (fail) {
+    if (fail || attempts.length <= failures) {
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ message: 'Mail service is busy' }));
       return;
@@ -42,9 +42,10 @@ async function startResend(t, { fail = false } = {}) {
   return { port: server.address().port, attempts };
 }
 
-async function startServer(t, { resendPort = null, env = {} } = {}) {
+async function startServer(t, { resendPort = null, env = {}, dataDir = null } = {}) {
   const port = await freePort();
-  const dataPath = await mkdtemp(path.join(os.tmpdir(), 'mtf-signin-server-'));
+  const dataPath = dataDir || await mkdtemp(path.join(os.tmpdir(), 'mtf-signin-server-'));
+  const ownsDataDir = !dataDir;
   // Drop any ambient PUBLIC_URL and TRUST_PROXY from the test runner.
   const inherited = { ...process.env };
   delete inherited.PUBLIC_URL;
@@ -90,23 +91,24 @@ async function startServer(t, { resendPort = null, env = {} } = {}) {
       }
     });
   });
-  t.after(async () => {
-    await new Promise((resolve) => {
-      if (child.exitCode !== null) return resolve();
-      const force = setTimeout(() => {
-        child.kill('SIGKILL');
-        resolve();
-      }, 1500);
-      force.unref();
-      child.once('exit', () => {
-        clearTimeout(force);
-        resolve();
-      });
-      child.kill('SIGTERM');
+  const stop = () => new Promise((resolve) => {
+    if (child.exitCode !== null) return resolve();
+    const force = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve();
+    }, 1500);
+    force.unref();
+    child.once('exit', () => {
+      clearTimeout(force);
+      resolve();
     });
-    await rm(dataPath, { recursive: true, force: true });
+    child.kill('SIGTERM');
   });
-  return { base: `http://127.0.0.1:${port}`, dataDir: dataPath };
+  t.after(async () => {
+    await stop();
+    if (ownsDataDir) await rm(dataPath, { recursive: true, force: true });
+  });
+  return { base: `http://127.0.0.1:${port}`, dataDir: dataPath, stop };
 }
 
 test('hosted sign-in sends a Resend email with the public HTTPS link and sets Secure cookies', async (t) => {
@@ -275,6 +277,80 @@ test('PUBLIC_URL https sets Secure cookies even without a proxy protocol header'
   assert.ok(cleared, 'sign-out clears the session cookie');
   assert.match(cleared, /;\s*Secure/i);
   assert.match(cleared, /;\s*Max-Age=0/i);
+});
+
+test('a retry after a 503 for missing sign-in email config works at once', async (t) => {
+  const resend = await startResend(t);
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mtf-signin-retry-'));
+  let off = null;
+  let on = null;
+  t.after(async () => {
+    if (on) await on.stop();
+    if (off) await off.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  off = await startServer(t, {
+    dataDir,
+    env: { PUBLIC_URL: 'https://app.example.com/', AUTH_LINK_COOLDOWN_MS: '60000' },
+  });
+  const first = await fetch(`${off.base}/api/auth/magic-link`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: EMAIL }),
+  });
+  assert.equal(first.status, 503);
+  assert.match((await first.json()).error, /Sign-in email is not set up/);
+  await off.stop();
+
+  on = await startServer(t, {
+    dataDir,
+    resendPort: resend.port,
+    env: { PUBLIC_URL: 'https://app.example.com/', AUTH_LINK_COOLDOWN_MS: '60000' },
+  });
+  const retry = await fetch(`${on.base}/api/auth/magic-link`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: EMAIL }),
+  });
+  assert.equal(retry.status, 200, 'the 503 must not spend the cooldown or create a token');
+  assert.deepEqual(await retry.json(), { ok: true });
+  assert.equal(resend.attempts.length, 1);
+  await on.stop();
+});
+
+test('a failed sign-in email send does not block an immediate retry', async (t) => {
+  const resend = await startResend(t, { failures: 1 });
+  const { base } = await startServer(t, {
+    resendPort: resend.port,
+    env: { PUBLIC_URL: 'https://app.example.com/', AUTH_LINK_COOLDOWN_MS: '60000' },
+  });
+
+  const first = await fetch(`${base}/api/auth/magic-link`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: EMAIL }),
+  });
+  assert.equal(first.status, 502);
+  assert.match((await first.json()).error, /Could not send the sign-in email/);
+  assert.equal(resend.attempts.length, 1);
+
+  const retry = await fetch(`${base}/api/auth/magic-link`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: EMAIL }),
+  });
+  assert.equal(retry.status, 200, 'the failed send must not spend the cooldown');
+  assert.deepEqual(await retry.json(), { ok: true });
+  assert.equal(resend.attempts.length, 2);
+
+  const link = resend.attempts[1].body.text.match(/https:\/\/app\.example\.com\/api\/auth\/verify\?token=[A-Za-z0-9_-]+/)?.[0];
+  assert.ok(link, 'the retry sends a link');
+  const token = new URL(link).searchParams.get('token');
+  const verify = await fetch(`${base}/api/auth/verify?token=${encodeURIComponent(token)}`, {
+    redirect: 'manual',
+  });
+  assert.equal(verify.status, 302, 'the link from the retry signs in');
 });
 
 test('untrusted proxy headers are ignored for origin, Secure cookies and caller limits', async (t) => {
