@@ -9,3 +9,5 @@ release/
 .cloud-attachments/
 *.log
 /*.png
+test-results/
+playwright-report/
