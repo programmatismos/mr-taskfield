@@ -1,5 +1,5 @@
 import { store, api, formatDateTime } from './store.js';
-import { esc, toast, toastAction, openPopover, toastBusy, toastRemaining } from './ui.js';
+import { esc, toast, toastAction, openPopover } from './ui.js';
 import { icon } from './icons.js';
 
 /*
@@ -10,7 +10,6 @@ import { icon } from './icons.js';
  */
 
 let timer = null;
-let toastWait = null;
 let openTaskCb = null;
 let saidThisSession = 0;
 
@@ -76,12 +75,6 @@ export async function checkReminders() {
     // One line per page load, not one per check. A browser that never asked
     // gets the switch right on the toast, so the alerts are one click away.
     if (!saidThisSession) {
-      // Let the toast on screen finish first, so it keeps its full time.
-      if (toastBusy()) {
-        clearTimeout(toastWait);
-        toastWait = setTimeout(checkReminders, toastRemaining() + 50);
-        return;
-      }
       saidThisSession = 1;
       const count = `${due.length} reminder${due.length === 1 ? '' : 's'} due`;
       const canAsk = typeof Notification !== 'undefined' && Notification.permission === 'default';

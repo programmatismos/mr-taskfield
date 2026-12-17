@@ -6,46 +6,82 @@ export const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
 
 const overlay = document.getElementById('overlay');
 const toastEl = document.getElementById('toast');
+const toastLive = document.getElementById('toast-live');
+/* ---------- toasts: one at a time, in order, so none cuts another short ---------- */
+
+const TOAST_MS = 2600;
+const TOAST_ACTION_MS = 6000;
+const TOAST_IMPORTANT_MS = 4500;
+const TOAST_MAX_MS = 10000;
+const TOAST_ACTION_MAX_MS = 12000;
+const TOAST_MS_PER_CHAR = 55;
 let toastTimer;
-let toastUntil = 0;
+let toastLiveTimer;
+let currentToast = null;
+const toastQueue = [];
 
-/** True while a toast is on screen and has not reached its end time. */
-export function toastBusy() {
-  return !toastEl.hidden && Date.now() < toastUntil;
+/** Longer messages stay up longer; important ones have a higher floor. */
+export function toastDuration(message, { action = false, important = false } = {}) {
+  const base = action ? TOAST_ACTION_MS : (important ? TOAST_IMPORTANT_MS : TOAST_MS);
+  const max = action ? TOAST_ACTION_MAX_MS : TOAST_MAX_MS;
+  const read = String(message ?? '').length * TOAST_MS_PER_CHAR;
+  return Math.min(max, Math.max(base, read));
 }
 
-/** Milliseconds left for the toast on screen. */
-export function toastRemaining() {
-  return Math.max(0, toastUntil - Date.now());
+function announceToast(item) {
+  if (!toastLive) return;
+  // Clear first, then set after a tick, so a repeated message is announced again.
+  toastLive.textContent = '';
+  clearTimeout(toastLiveTimer);
+  toastLiveTimer = setTimeout(() => {
+    toastLive.textContent = item.label ? `${item.message}. ${item.label}.` : item.message;
+  }, 20);
 }
 
-export function toast(message) {
-  toastEl.textContent = message;
-  toastEl.hidden = false;
+function finishToast(item) {
+  if (item && currentToast !== item) return;
   clearTimeout(toastTimer);
-  toastUntil = Date.now() + 2600;
-  toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2600);
+  toastTimer = null;
+  currentToast = null;
+  toastEl.hidden = true;
+  showNextToast();
+}
+
+function showNextToast() {
+  if (currentToast || !toastQueue.length) return;
+  currentToast = toastQueue.shift();
+  const item = currentToast;
+  if (item.label) {
+    toastEl.innerHTML = '';
+    const text = document.createElement('span');
+    text.textContent = item.message;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action';
+    btn.textContent = item.label;
+    btn.addEventListener('click', async () => {
+      if (currentToast !== item) return;
+      finishToast(item);
+      await item.onAction();
+    });
+    toastEl.append(text, btn);
+  } else {
+    toastEl.textContent = item.message;
+  }
+  toastEl.hidden = false;
+  announceToast(item);
+  toastTimer = setTimeout(() => finishToast(item), item.duration);
+}
+
+export function toast(message, { important = false } = {}) {
+  toastQueue.push({ message, duration: toastDuration(message, { important }) });
+  showNextToast();
 }
 
 /** A toast with one action button, e.g. Undo after a delete. */
-export function toastAction(message, label, onAction) {
-  clearTimeout(toastTimer);
-  toastEl.innerHTML = '';
-  const text = document.createElement('span');
-  text.textContent = message;
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'toast-action';
-  btn.textContent = label;
-  btn.addEventListener('click', async () => {
-    toastEl.hidden = true;
-    clearTimeout(toastTimer);
-    await onAction();
-  });
-  toastEl.append(text, btn);
-  toastEl.hidden = false;
-  toastUntil = Date.now() + 6000;
-  toastTimer = setTimeout(() => { toastEl.hidden = true; }, 6000);
+export function toastAction(message, label, onAction, { important = false } = {}) {
+  toastQueue.push({ message, label, onAction, duration: toastDuration(message, { action: true, important }) });
+  showNextToast();
 }
 
 /* ---------- Escape stack: the topmost surface eats the key ---------- */
