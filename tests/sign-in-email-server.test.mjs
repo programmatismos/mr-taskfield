@@ -44,17 +44,23 @@ async function startResend(t, { fail = false } = {}) {
 
 async function startServer(t, { resendPort = null, env = {} } = {}) {
   const port = await freePort();
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mtf-signin-server-'));
+  const dataPath = await mkdtemp(path.join(os.tmpdir(), 'mtf-signin-server-'));
+  // Drop any ambient PUBLIC_URL and TRUST_PROXY from the test runner.
+  const inherited = { ...process.env };
+  delete inherited.PUBLIC_URL;
+  delete inherited.TRUST_PROXY;
   const child = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
     env: {
-      ...process.env,
+      ...inherited,
       PORT: String(port),
-      DATA_DIR: dataDir,
+      DATA_DIR: dataPath,
       LICENSE_SECRET: 'test-license-secret-xyz',
       ADMIN_PATH: '',
       ADMIN_PASSWORD: '',
       AUTH_DEV: '',
+      PUBLIC_URL: '',
+      TRUST_PROXY: '0',
       AUTH_LINK_COOLDOWN_MS: '0',
       AUTH_LINK_HOUR_MAX: '100',
       AUTH_CALLER_MAX: '100',
@@ -98,9 +104,9 @@ async function startServer(t, { resendPort = null, env = {} } = {}) {
       });
       child.kill('SIGTERM');
     });
-    await rm(dataDir, { recursive: true, force: true });
+    await rm(dataPath, { recursive: true, force: true });
   });
-  return { base: `http://127.0.0.1:${port}`, dataDir };
+  return { base: `http://127.0.0.1:${port}`, dataDir: dataPath };
 }
 
 test('hosted sign-in sends a Resend email with the public HTTPS link and sets Secure cookies', async (t) => {
@@ -177,4 +183,180 @@ test('hosted sign-in reports a clear error when Resend fails or is not set up', 
   });
   assert.equal(missing.status, 503);
   assert.match((await missing.json()).error, /Sign-in email is not set up/);
+});
+
+function postMagicLink(baseUrl, headers = {}, email = EMAIL) {
+  const url = new URL('/api/auth/magic-link', baseUrl);
+  const payload = JSON.stringify({ email });
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        let body = null;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* not JSON */ }
+        resolve({ status: res.statusCode, body });
+      });
+    });
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+test('production sign-in is off when PUBLIC_URL is missing or invalid, with no Host fallback', async (t) => {
+  const resend = await startResend(t);
+  for (const publicUrl of ['', 'http://app.example.com', 'not a url']) {
+    const { base, dataDir } = await startServer(t, {
+      resendPort: resend.port,
+      env: { PUBLIC_URL: publicUrl, TRUST_PROXY: '1' },
+    });
+    const res = await postMagicLink(base, {
+      host: 'evil.example',
+      'x-forwarded-host': 'evil.example',
+      'x-forwarded-proto': 'https',
+    });
+    assert.equal(res.status, 503, `PUBLIC_URL=${JSON.stringify(publicUrl)} must not use the Host header`);
+    assert.match(res.body.error, /Sign-in is not set up/);
+    assert.equal('devLink' in res.body, false);
+    await assert.rejects(access(path.join(dataDir, 'outbox.log')));
+  }
+  assert.equal(resend.attempts.length, 0, 'no email is sent without a public origin');
+});
+
+test('PUBLIC_URL https sets Secure cookies even without a proxy protocol header', async (t) => {
+  const resend = await startResend(t);
+  const { base } = await startServer(t, {
+    resendPort: resend.port,
+    env: { PUBLIC_URL: 'https://app.example.com/', TRUST_PROXY: '0' },
+  });
+
+  const res = await fetch(`${base}/api/auth/magic-link`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: EMAIL }),
+  });
+  assert.equal(res.status, 200);
+  const sent = resend.attempts[0];
+  const link = sent.body.text.match(/https:\/\/app\.example\.com\/api\/auth\/verify\?token=[A-Za-z0-9_-]+/)?.[0];
+  assert.ok(link);
+  const token = new URL(link).searchParams.get('token');
+
+  // No X-Forwarded-Proto header and no trusted proxy: PUBLIC_URL alone decides.
+  const verify = await fetch(`${base}/api/auth/verify?token=${encodeURIComponent(token)}`, {
+    redirect: 'manual',
+  });
+  assert.equal(verify.status, 302);
+  const cookies = verify.headers.getSetCookie();
+  const sid = cookies.find((part) => part.startsWith('sid='));
+  const did = cookies.find((part) => part.startsWith('did='));
+  assert.ok(sid && did, 'verify sets both app cookies');
+  for (const cookie of [sid, did]) {
+    assert.match(cookie, /;\s*Secure/i, 'HTTPS PUBLIC_URL must add the Secure flag');
+  }
+
+  // Sign-out clears the cookie with the same Secure flag.
+  const sidValue = sid.split(';')[0];
+  const signOut = await fetch(`${base}/api/auth/sign-out`, {
+    method: 'POST',
+    headers: { cookie: sidValue },
+  });
+  assert.equal(signOut.status, 200);
+  const cleared = signOut.headers.getSetCookie().find((part) => part.startsWith('sid='));
+  assert.ok(cleared, 'sign-out clears the session cookie');
+  assert.match(cleared, /;\s*Secure/i);
+  assert.match(cleared, /;\s*Max-Age=0/i);
+});
+
+test('untrusted proxy headers are ignored for origin, Secure cookies and caller limits', async (t) => {
+  const { base } = await startServer(t, {
+    env: {
+      AUTH_DEV: '1',
+      PUBLIC_URL: '',
+      TRUST_PROXY: '0',
+      AUTH_LINK_COOLDOWN_MS: '0',
+      AUTH_CALLER_MAX: '2',
+    },
+  });
+
+  const first = await postMagicLink(base, {
+    host: 'local.test',
+    'x-forwarded-host': 'evil.example',
+    'x-forwarded-proto': 'https',
+    'x-forwarded-for': '203.0.113.1',
+  });
+  assert.equal(first.status, 200);
+  assert.ok(
+    first.body.devLink.startsWith('http://local.test/api/auth/verify?token='),
+    'spoofed proto and host do not change the dev link',
+  );
+  const token = new URL(first.body.devLink).searchParams.get('token');
+
+  const verify = await fetch(`${base}/api/auth/verify?token=${encodeURIComponent(token)}`, {
+    redirect: 'manual',
+    headers: { 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.1' },
+  });
+  assert.equal(verify.status, 302);
+  const cookies = verify.headers.getSetCookie();
+  const sid = cookies.find((part) => part.startsWith('sid='));
+  const did = cookies.find((part) => part.startsWith('did='));
+  assert.ok(sid && did, 'verify sets both app cookies');
+  for (const cookie of [sid, did]) {
+    assert.doesNotMatch(cookie, /;\s*Secure/i, 'an untrusted X-Forwarded-Proto must not add Secure');
+  }
+
+  // Sign-out with an untrusted proto header still clears the cookie, without Secure.
+  const signOut = await fetch(`${base}/api/auth/sign-out`, {
+    method: 'POST',
+    headers: { cookie: sid.split(';')[0], 'x-forwarded-proto': 'https' },
+  });
+  assert.equal(signOut.status, 200);
+  const cleared = signOut.headers.getSetCookie().find((part) => part.startsWith('sid='));
+  assert.ok(cleared, 'sign-out clears the session cookie');
+  assert.doesNotMatch(cleared, /;\s*Secure/i);
+  assert.match(cleared, /;\s*Max-Age=0/i);
+
+  // A spoofed X-Forwarded-For address does not start a new caller bucket.
+  const second = await postMagicLink(base, { 'x-forwarded-for': '203.0.113.2' }, 'second@example.com');
+  assert.equal(second.status, 200);
+  const third = await postMagicLink(base, { 'x-forwarded-for': '203.0.113.3' }, 'third@example.com');
+  assert.equal(third.status, 429, 'the caller limit still counts the real socket address');
+});
+
+test('sign-out clears the Secure cookie when HTTPS comes from a trusted proxy', async (t) => {
+  const { base } = await startServer(t, {
+    env: { AUTH_DEV: '1', PUBLIC_URL: '', TRUST_PROXY: '1' },
+  });
+
+  const request = await postMagicLink(base, { 'x-forwarded-proto': 'https' });
+  assert.equal(request.status, 200);
+  const token = new URL(request.body.devLink).searchParams.get('token');
+
+  const verify = await fetch(`${base}/api/auth/verify?token=${encodeURIComponent(token)}`, {
+    redirect: 'manual',
+    headers: { 'x-forwarded-proto': 'https' },
+  });
+  assert.equal(verify.status, 302);
+  const sid = verify.headers.getSetCookie().find((part) => part.startsWith('sid='));
+  assert.ok(sid, 'verify sets the session cookie');
+  assert.match(sid, /;\s*Secure/i, 'a trusted HTTPS proxy sets Secure');
+
+  const signOut = await fetch(`${base}/api/auth/sign-out`, {
+    method: 'POST',
+    headers: { cookie: sid.split(';')[0], 'x-forwarded-proto': 'https' },
+  });
+  assert.equal(signOut.status, 200);
+  const cleared = signOut.headers.getSetCookie().find((part) => part.startsWith('sid='));
+  assert.ok(cleared, 'sign-out clears the session cookie');
+  assert.match(cleared, /;\s*Secure/i, 'sign-out clears the cookie with the same Secure flag');
+  assert.match(cleared, /;\s*Max-Age=0/i);
 });

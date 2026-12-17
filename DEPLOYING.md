@@ -134,6 +134,7 @@ Keep `LICENSE_SECRET` and `KEY_ENCRYPTION_SECRET` safe. If you change
 `KEY_ENCRYPTION_SECRET`, saved AI provider keys cannot be read.
 
 Set `PUBLIC_URL` to your public HTTPS address. Sign-in links use this address.
+If `PUBLIC_URL` is missing or not HTTPS, hosted sign-in is off.
 Set `TRUST_PROXY=1` because Caddy is one proxy hop in front of the app. Leave
 `AUTH_DEV` unset. Leave `POLAR_SERVER` unset to use live Polar payments.
 
@@ -372,7 +373,7 @@ sudo journalctl -u mr-taskfield -n 50 --no-pager
 
 ## Before public customer launch
 
-- Keep `PUBLIC_URL` set to the public HTTPS address.
+- Keep `PUBLIC_URL` set to the public HTTPS address. Sign-in is off without it.
 - Verify your sending domain in Resend and set `RESEND_API_KEY` and `MAIL_FROM`.
   In production, sign-in links and licence emails are sent through Resend.
 - Create the production Polar product, token and webhook endpoint.

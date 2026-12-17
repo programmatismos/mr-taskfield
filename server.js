@@ -44,21 +44,32 @@ const HOST = '127.0.0.1';
 const TRUST_PROXY = Math.max(0, Math.floor(Number(process.env.TRUST_PROXY || 0)));
 const OUTBOX = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'outbox.log');
 
+const AUTH_DEV = process.env.AUTH_DEV === '1';
+
+/*
+ * The public HTTPS origin for sign-in links. In production a missing or bad
+ * PUBLIC_URL leaves sign-in off; it never falls back to the Host header, which
+ * the caller controls. Only local dev may use the request origin.
+ */
 const PUBLIC_URL = (() => {
   const raw = String(process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
-  if (!raw) return '';
+  if (!raw) {
+    if (!AUTH_DEV) console.warn('[auth] PUBLIC_URL is not set; sign-in is off');
+    return '';
+  }
   try {
     const url = new URL(raw);
-    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && process.env.AUTH_DEV === '1')) {
-      console.warn('[auth] PUBLIC_URL must use https; sign-in links will use the request host');
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && AUTH_DEV)) {
+      console.warn('[auth] PUBLIC_URL must use https; sign-in is off');
       return '';
     }
     return url.origin;
   } catch {
-    console.warn('[auth] PUBLIC_URL is not a valid URL; sign-in links will use the request host');
+    console.warn('[auth] PUBLIC_URL is not a valid URL; sign-in is off');
     return '';
   }
 })();
+const PUBLIC_URL_IS_HTTPS = PUBLIC_URL.startsWith('https://');
 
 function callerIp(req) {
   const socket = req.socket.remoteAddress || 'unknown';
@@ -85,6 +96,7 @@ function requestIsHttps(req) {
 
 function publicOrigin(req) {
   if (PUBLIC_URL) return PUBLIC_URL;
+  if (!AUTH_DEV) return null;
   const host = req.headers.host || `${HOST}:${PORT}`;
   return `${requestIsHttps(req) ? 'https' : 'http'}://${host}`;
 }
@@ -188,7 +200,9 @@ function readCookie(req, name) {
 
 function appendCookie(req, res, name, value, maxAgeMs) {
   const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax'];
-  if (requestIsHttps(req)) parts.push('Secure');
+  // A public HTTPS origin means the browser only talks to us over HTTPS, even
+  // when a proxy leaves out X-Forwarded-Proto.
+  if (requestIsHttps(req) || PUBLIC_URL_IS_HTTPS) parts.push('Secure');
   if (maxAgeMs !== undefined) parts.push(`Max-Age=${Math.floor(maxAgeMs / 1000)}`);
   const prior = res.getHeader('set-cookie');
   res.setHeader('set-cookie', prior ? [...[].concat(prior), parts.join('; ')] : parts.join('; '));
@@ -312,6 +326,10 @@ const routes = [
   ['POST', /^\/api\/auth\/magic-link$/, async (req, res) => {
     const body = await readBody(req);
     const origin = publicOrigin(req);
+    if (!origin) {
+      console.warn('[auth] Sign-in is off. Set PUBLIC_URL to the public HTTPS address.');
+      throw new HttpError(503, 'Sign-in is not set up. Try again later.');
+    }
     let result;
     try {
       result = sendMagicLink(body.email, origin, { ip: callerIp(req) });
@@ -319,7 +337,7 @@ const routes = [
       if (err.retryAfter) res.setHeader('retry-after', String(err.retryAfter));
       throw err instanceof HttpError ? err : new HttpError(400, err.message);
     }
-    if (process.env.AUTH_DEV === '1') {
+    if (AUTH_DEV) {
       await writeDevLink(result.user.email, result.link);
       return send(res, 200, { ok: true, devLink: result.link });
     }
