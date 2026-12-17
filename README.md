@@ -26,6 +26,11 @@ For development with auto-restart:
 npm run dev
 ```
 
+To deploy on a small Linux server with HTTPS, systemd and SQLite backups, read
+[DEPLOYING.md](DEPLOYING.md). When you host behind an HTTPS proxy, set
+`PUBLIC_URL` to your public HTTPS address and set `RESEND_API_KEY` and
+`MAIL_FROM` so sign-in links are sent by email.
+
 ## Run the desktop app
 
 You need Rust and the Tauri prerequisites for your system. See
