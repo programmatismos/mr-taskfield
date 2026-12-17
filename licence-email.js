@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { db, HttpError } from './db.js';
-import { signLicenseKey } from './account.js';
+import { keyForLicence, hasAdminLicences, sendResendEmail } from './licence-helpers.js';
 
 const now = () => new Date().toISOString();
 const sha = (value) => createHash('sha256').update(value).digest('hex');
@@ -8,7 +8,34 @@ const sha = (value) => createHash('sha256').update(value).digest('hex');
 const EMAIL_WINDOW_MS = 10 * 60 * 1000;
 const EMAIL_MAX = 5;
 
-function spendRecoveryEmail(userId) {
+// Sends that are waiting for Resend. A revocation aborts the matching ones.
+const activeRecoverySends = new Map();
+
+function trackRecoverySend(keyHash, controller) {
+  let sends = activeRecoverySends.get(keyHash);
+  if (!sends) {
+    sends = new Set();
+    activeRecoverySends.set(keyHash, sends);
+  }
+  sends.add(controller);
+  return () => {
+    sends.delete(controller);
+    if (!sends.size) activeRecoverySends.delete(keyHash);
+  };
+}
+
+/** Stops a recovery email that is still on its way to Resend for a revoked key. */
+export function cancelLicenceRecoverySends(keyHash) {
+  const sends = activeRecoverySends.get(keyHash);
+  if (!sends) return;
+  for (const controller of sends) controller.abort();
+}
+
+/*
+ * Take one of the five tries for the current window and return a receipt.
+ * The call is still in flight, so a failed send hands the try back.
+ */
+function reserveRecoveryEmail(userId) {
   const stamp = Date.now();
   const iso = new Date(stamp).toISOString();
   const key = `licence-email:${sha(userId)}`;
@@ -17,7 +44,7 @@ function spendRecoveryEmail(userId) {
     db.prepare(`INSERT INTO auth_limits (key, count, window_start, updated_at) VALUES (?,?,?,?)
       ON CONFLICT(key) DO UPDATE SET count = 1, window_start = excluded.window_start, updated_at = excluded.updated_at`)
       .run(key, 1, iso, iso);
-    return;
+    return { key, windowStart: iso };
   }
   if (row.count >= EMAIL_MAX) {
     const waitMs = new Date(row.window_start).getTime() + EMAIL_WINDOW_MS - stamp;
@@ -26,20 +53,24 @@ function spendRecoveryEmail(userId) {
     throw err;
   }
   db.prepare('UPDATE auth_limits SET count = count + 1, updated_at = ? WHERE key = ?').run(iso, key);
+  return { key, windowStart: row.window_start };
 }
 
-const keyForLicence = (row) => signLicenseKey({ id: row.id, plan: row.plan, seats: row.seats, exp: row.expires_at });
-
-const hasAdminLicences = () => Boolean(db.prepare(
-  "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'admin_licences'",
-).get());
+function releaseRecoveryEmail({ key, windowStart }) {
+  // Only the window that was charged is refunded. A new window keeps its own count.
+  db.prepare(`UPDATE auth_limits SET count = count - 1, updated_at = ?
+    WHERE key = ? AND window_start = ? AND count > 0`).run(now(), key, windowStart);
+}
 
 function licenceResult(email, row) {
+  const key = keyForLicence(row);
   return {
     email,
-    key: keyForLicence(row),
+    key,
     seats: row.seats,
     expiresAt: row.expires_at ?? null,
+    licenceId: row.id,
+    keyHash: sha(key),
   };
 }
 
@@ -74,6 +105,14 @@ function recoverableLicence(user) {
   return null;
 }
 
+// The chosen key can be revoked or expire while Resend is slow to answer.
+function licenceStillActive(licence) {
+  const row = db.prepare('SELECT * FROM admin_licences WHERE id = ?').get(licence.licenceId);
+  if (!row || row.revoked_at) return false;
+  if (row.expires_at && row.expires_at <= now()) return false;
+  return !db.prepare('SELECT 1 AS gone FROM revoked_keys WHERE key_hash = ?').get(sha(keyForLicence(row)));
+}
+
 function recoveryEmailText(licence) {
   return [
     'Hello,',
@@ -101,34 +140,42 @@ export async function sendLicenceRecoveryEmail(userId, emailConfig) {
   const licence = recoverableLicence(user);
   if (!licence) throw new HttpError(404, 'No active licence key to email. Activate a key first, or buy a licence.');
 
-  spendRecoveryEmail(user.id);
+  const reservation = reserveRecoveryEmail(user.id);
+  const controller = new AbortController();
+  const stopTracking = trackRecoverySend(licence.keyHash, controller);
+  let refunded = false;
+  const refund = () => {
+    if (refunded) return;
+    refunded = true;
+    releaseRecoveryEmail(reservation);
+  };
+  const revokedError = () => new HttpError(409, 'That licence key is no longer active (it may have been revoked or expired), so the email was not sent.');
 
-  let response;
   try {
-    response = await fetch(`${emailConfig.apiBase}/emails`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${emailConfig.apiKey}`,
-        'content-type': 'application/json',
-        accept: 'application/json',
-        'idempotency-key': `licence-recovery/${user.id}/${randomUUID()}`,
-      },
-      body: JSON.stringify({
-        from: emailConfig.from,
-        to: [user.email],
+    // Check again just before the send starts.
+    if (controller.signal.aborted || !licenceStillActive(licence)) {
+      refund();
+      throw revokedError();
+    }
+    try {
+      await sendResendEmail(emailConfig, {
+        to: user.email,
         subject: 'Your Mr. TaskField licence key',
         text: recoveryEmailText(licence),
-      }),
-      signal: AbortSignal.timeout(20_000),
-    });
-  } catch (err) {
-    throw new HttpError(502, `Could not reach Resend: ${err.message}`);
+        idempotencyKey: `licence-recovery/${user.id}/${randomUUID()}`,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      refund();
+      if (controller.signal.aborted || !licenceStillActive(licence)) throw revokedError();
+      throw new HttpError(502, err.message);
+    }
+    if (controller.signal.aborted || !licenceStillActive(licence)) {
+      refund();
+      throw revokedError();
+    }
+    return { sent: true, email: user.email };
+  } finally {
+    stopTracking();
   }
-  let data = {};
-  try { data = await response.json(); } catch { /* not JSON */ }
-  if (!response.ok) {
-    const detail = typeof data?.message === 'string' ? data.message : (typeof data?.error === 'string' ? data.error : '');
-    throw new HttpError(502, `Resend did not send the email (${response.status})${detail ? `: ${detail}` : ''}`);
-  }
-  return { sent: true, email: user.email };
 }

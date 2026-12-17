@@ -78,8 +78,21 @@ async function sendReminder(emailConfig, licence, key) {
   }
 }
 
-/** Check active licences that expire within the reminder window and email each one once. */
-export async function runExpiryReminders(emailConfig, { days = expiryReminderDays(), now = new Date() } = {}) {
+let activeReminderRun = null;
+
+/**
+ * Check active licences that expire within the reminder window and email each one once.
+ * One check runs at a time: a slow send must not let the next timer tick send again.
+ */
+export function runExpiryReminders(emailConfig, options = {}) {
+  if (activeReminderRun) return activeReminderRun;
+  activeReminderRun = checkExpiryReminders(emailConfig, options).finally(() => {
+    activeReminderRun = null;
+  });
+  return activeReminderRun;
+}
+
+async function checkExpiryReminders(emailConfig, { days = expiryReminderDays(), now = new Date() } = {}) {
   if (!emailConfig?.apiKey || !emailConfig?.from) return { sent: 0, failed: 0 };
   ensureTable();
   if (!hasAdminLicences()) return { sent: 0, failed: 0 };

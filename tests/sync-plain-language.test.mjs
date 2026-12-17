@@ -25,7 +25,7 @@ globalThis.document = {
 };
 
 const { auth, store } = await import('../public/js/store.js');
-const { sync, syncNow, queueRow, syncSummary, plainSyncProblem } = await import('../public/js/sync.js');
+const { sync, syncNow, queueRow, queuedRows, syncSummary, plainSyncProblem } = await import('../public/js/sync.js');
 
 const originalFetch = globalThis.fetch;
 const signIn = (id, deviceId) => Object.assign(auth, {
@@ -52,6 +52,56 @@ test('waiting changes are named and a network failure is shown in plain words', 
     assert.match(plainSyncProblem('Failed to fetch'), /Check the internet connection/);
     assert.equal(sync.waiting.length, 1, 'the waiting change stays listed after a failed sync');
     assert.equal(sync.waiting[0].label, 'task “Buy milk”');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a change saved while a push is in flight stays in the outbox', async () => {
+  memory.clear();
+  store.tasks = [];
+  Object.assign(sync, {
+    status: 'idle', cursor: 0, queued: 0, waiting: [],
+    lastSyncedAt: null, error: null, lastRejected: [], lastConflicts: [],
+  });
+  signIn('usr-race-1', 'dev-race-1');
+  assert.equal(queueRow({ entity: 'task', id: 'tsk-race', title: 'Old title', baseRev: 1 }), true);
+
+  let calls = 0;
+  let releasePush;
+  const pushSeen = new Promise((resolve) => { releasePush = resolve; });
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (url === '/api/sync/push' && calls === 1) {
+      releasePush();
+      // The customer saves an edit to the same task and adds another task
+      // while the push request is still waiting for its answer.
+      queueRow({ entity: 'task', id: 'tsk-race', title: 'New title', baseRev: 1 });
+      queueRow({ entity: 'task', id: 'tsk-race-2', title: 'Second task', baseRev: 0 });
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          applied: [{ entity: 'task', from: 'tsk-race', id: 'tsk-race' }],
+          conflicts: [],
+          rejected: [],
+        }),
+      };
+    }
+    if (String(url).startsWith('/api/sync/pull')) {
+      return { status: 200, ok: true, json: async () => ({ cursor: 3, hasMore: false, fields: [], tasks: [] }) };
+    }
+    return { status: 200, ok: true, json: async () => ({ ok: true }) };
+  };
+  try {
+    await syncNow();
+    await pushSeen;
+    assert.equal(queuedRows(), 2, 'the edit and the new task must stay queued');
+    assert.equal(sync.queued, 2);
+    assert.deepEqual(sync.waiting.map((w) => w.label), ['task “New title”', 'task “Second task”']);
+    const saved = JSON.parse(memory.get('fields.sync.outbox.usr-race-1'));
+    assert.equal(saved.find((r) => r.id === 'tsk-race').title, 'New title');
+    assert.ok(saved.some((r) => r.id === 'tsk-race-2'));
   } finally {
     globalThis.fetch = originalFetch;
   }

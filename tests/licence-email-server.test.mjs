@@ -27,20 +27,34 @@ const cookieHeader = (res, name) => res.headers.getSetCookie()
   .map((part) => part.split(';')[0])
   .find((part) => part.startsWith(`${name}=`));
 
-async function startResend(t) {
+async function startResend(t, { delayMs = 0 } = {}) {
   const sent = [];
+  const control = { mode: 'ok', announce: null };
   const server = http.createServer(async (req, res) => {
     const chunks = [];
+    let closed = false;
+    res.on('close', () => { closed = true; });
     for await (const chunk of req) chunks.push(chunk);
+    if (control.announce) control.announce();
+    if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (closed) return;
     let body = null;
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* bad body */ }
+    if (control.mode === 'fail') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Mail service is busy' }));
+      return;
+    }
     sent.push({ method: req.method, url: req.url, headers: req.headers, body });
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ id: `email-${sent.length}` }));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  return { port: server.address().port, sent };
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(resolve);
+  }));
+  return { port: server.address().port, sent, control };
 }
 
 async function startServer(t, resendPort) {
@@ -245,6 +259,74 @@ test('Send my licence key gives a clear error for no usable key and never emails
   assert.equal(expired.status, 404);
   assert.match((await expired.json()).error, /No active licence key to email/);
   assert.equal(resend.sent.length, 0);
+});
+
+test('a failed licence email does not use one of the five tries', async (t) => {
+  const resend = await startResend(t);
+  const { base, adminBase } = await startServer(t, resend.port);
+  const admin = await adminLogin(adminBase);
+  const created = await json(await admin('/api/orders', {
+    method: 'POST',
+    body: { customerEmail: EMAIL, seats: 2, amount: 20, currency: 'USD' },
+  }), 201);
+  await json(await admin(`/api/orders/${created.order.id}/pay`, { method: 'POST', body: {} }));
+  const cookie = await signIn(base, EMAIL);
+  const requestKey = () => fetch(`${base}/api/account/license/email`, {
+    method: 'POST',
+    headers: { cookie },
+  });
+
+  resend.control.mode = 'fail';
+  for (let i = 0; i < 5; i++) {
+    const failed = await requestKey();
+    assert.equal(failed.status, 502);
+    assert.match((await failed.json()).error, /Resend did not send the email/);
+  }
+  assert.equal(resend.sent.length, 0);
+
+  // None of the five failed sends used a try, so five real sends still work.
+  resend.control.mode = 'ok';
+  for (let i = 0; i < 5; i++) {
+    const ok = await requestKey();
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).sent, true);
+  }
+  assert.equal(resend.sent.length, 5);
+  const blocked = await requestKey();
+  assert.equal(blocked.status, 429);
+  assert.equal(resend.sent.length, 5);
+});
+
+test('a key revoked during a slow recovery email is not emailed', async (t) => {
+  const resend = await startResend(t, { delayMs: 300 });
+  const { base, adminBase } = await startServer(t, resend.port);
+  const admin = await adminLogin(adminBase);
+  const created = await json(await admin('/api/orders', {
+    method: 'POST',
+    body: { customerEmail: EMAIL, seats: 2, amount: 20, currency: 'USD' },
+  }), 201);
+  await json(await admin(`/api/orders/${created.order.id}/pay`, { method: 'POST', body: {} }));
+  const overview = await json(await admin('/api/overview'));
+  const licenceId = overview.orders.find((o) => o.id === created.order.id).licence.id;
+  const cookie = await signIn(base, EMAIL);
+
+  let reached;
+  const resendSeen = new Promise((resolve) => { reached = resolve; });
+  resend.control.announce = () => reached();
+  const pending = fetch(`${base}/api/account/license/email`, {
+    method: 'POST',
+    headers: { cookie },
+  });
+
+  // Resend holds the request open. Revoke the key while that send is waiting.
+  await resendSeen;
+  await json(await admin(`/api/licences/${licenceId}/revoke`, { method: 'POST', body: {} }));
+
+  const res = await pending;
+  assert.equal(res.status, 409);
+  assert.match((await res.json()).error, /revoked or expired/);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(resend.sent.length, 0, 'the revoked key must not be emailed');
 });
 
 test('Send my licence key stops after 5 requests in the rate-limit window', async (t) => {

@@ -121,6 +121,7 @@ async function flushOutbox(userId) {
     return false;
   }
   const byKey = new Map(rows.map((r) => [`${r.entity}:${r.id}`, r]));
+  const sent = new Map(rows.map((r) => [`${r.entity}:${r.id}`, JSON.stringify(r)]));
 
   const res = await fetch('/api/sync/push', {
     method: 'POST',
@@ -167,7 +168,13 @@ async function flushOutbox(userId) {
     };
   });
 
-  writeOutbox(userId, rows.filter((r) => !done.has(`${r.entity}:${r.id}`)));
+  // Keep a change saved while the push was in flight. A row leaves the outbox
+  // only when it was sent as-is; a newer edit to the same row stays queued.
+  const current = readOutbox(userId);
+  writeOutbox(userId, current.filter((r) => {
+    const key = `${r.entity}:${r.id}`;
+    return !done.has(key) || JSON.stringify(r) !== sent.get(key);
+  }));
   if (conflicts.length) sync.lastConflicts = conflicts;
   sync.lastRejected = rejected;
   if (conflicts.length || rejected.length) changed = true;

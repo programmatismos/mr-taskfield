@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { db, HttpError, tx } from './db.js';
 import { signLicenseKey } from './account.js';
+import { cancelLicenceRecoverySends } from './licence-email.js';
 import { enforceSeats } from './auth.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -299,6 +300,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       db.prepare('UPDATE licenses SET revoked_at = ?, revoked_reason = ?, reissue_seats = ? WHERE key_hash = ? AND revoked_at IS NULL')
         .run(stamp, reason, reissueSeats, hash);
     }
+    cancelLicenceRecoverySends(hash);
     if (enforce) for (const userId of userIds) enforceSeats(userId);
   }
 
