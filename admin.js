@@ -35,6 +35,15 @@ const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 10;
 // A new payment link stays out of the Needs attention card for this long.
 const UNPAID_GRACE_MS = 10 * 60 * 1000;
+const envInt = (name, fallback) => {
+  const raw = process.env[name];
+  const value = Number(raw);
+  return raw === undefined || raw === '' || !Number.isFinite(value)
+    ? fallback
+    : Math.max(1, Math.floor(value));
+};
+const ACTION_LOG_LIMIT = envInt('ADMIN_ACTION_LOG_LIMIT', 200);
+const ACTION_RETENTION_DAYS = envInt('ADMIN_ACTION_RETENTION_DAYS', 180);
 const WEBHOOK_PATH = '/api/payments/polar/webhook';
 const WEBHOOK_TOLERANCE_SECONDS = 300;
 
@@ -180,6 +189,7 @@ CREATE TABLE IF NOT EXISTS admin_actions (
 
 CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at);
 `);
+  pruneActionLog();
 
   // Orders made before payments existed lack these columns.
   const orderColumns = db.prepare('PRAGMA table_info(admin_orders)').all().map((c) => c.name);
@@ -328,9 +338,19 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
     return [...users];
   }
 
+  // Keep the action log small: drop old rows and anything past the newest limit.
+  function pruneActionLog() {
+    const cutoff = new Date(Date.now() - ACTION_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare('DELETE FROM admin_actions WHERE created_at < ?').run(cutoff);
+    db.prepare(`DELETE FROM admin_actions WHERE rowid NOT IN (
+      SELECT rowid FROM admin_actions ORDER BY created_at DESC, rowid DESC LIMIT ?
+    )`).run(ACTION_LOG_LIMIT);
+  }
+
   function logAction(action, { orderId = null, licenceId = null, customerEmail = null, reason }) {
     db.prepare(`INSERT INTO admin_actions (id, created_at, action, order_id, licence_id, customer_email, reason)
       VALUES (?,?,?,?,?,?,?)`).run(`act-${randomUUID()}`, now(), action, orderId, licenceId, customerEmail, reason);
+    pruneActionLog();
   }
 
   /* ---------- orders ---------- */
@@ -1156,7 +1176,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       expiring,
     };
 
-    const actions = db.prepare('SELECT * FROM admin_actions ORDER BY created_at DESC, rowid DESC').all().map((a) => ({
+    const actions = db.prepare('SELECT * FROM admin_actions ORDER BY created_at DESC, rowid DESC LIMIT ?').all(ACTION_LOG_LIMIT).map((a) => ({
       id: a.id,
       createdAt: a.created_at,
       action: a.action,

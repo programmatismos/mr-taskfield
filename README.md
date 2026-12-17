@@ -76,7 +76,9 @@ revokes keys directly. The Accounts tab lists accounts and their active
 licences. Each tab has a search box and a status filter; the line beside them
 shows how many rows match. The Action log tab records each paid-order edit,
 reissue, refund, key revoke, End hold and account deactivation with the time,
-order and reason. Without the env vars, the admin routes do not exist and the URL shows
+order, licence and reason. It keeps the latest 200 actions and removes entries
+older than 180 days; set `ADMIN_ACTION_LOG_LIMIT` or
+`ADMIN_ACTION_RETENTION_DAYS` to change these. Without the env vars, the admin routes do not exist and the URL shows
 the normal app. Put the server behind HTTPS before you use the portal on the
 internet.
 

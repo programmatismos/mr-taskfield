@@ -356,6 +356,24 @@ test('licences expiring soon appear in admin attention and email one reminder', 
   assert.match(mail.text, /devices are signed out/);
 });
 
+test('the admin action log keeps only the newest entries up to the limit', async (t) => {
+  const { adminBase } = await startServer(t, { env: { ADMIN_ACTION_LOG_LIMIT: '3' } });
+  const admin = await adminLogin(adminBase);
+  const licenceIds = [];
+  for (let i = 0; i < 5; i++) {
+    const issued = await json(await admin('/api/licences', {
+      method: 'POST',
+      body: { customerEmail: EMAIL, seats: 1 },
+    }), 201);
+    licenceIds.push(issued.licence.id);
+    await json(await admin(`/api/licences/${issued.licence.id}/revoke`, { method: 'POST', body: {} }));
+  }
+
+  const overview = await json(await admin('/api/overview'));
+  assert.equal(overview.actions.length, 3, 'the overview returns only the newest entries');
+  assert.deepEqual(overview.actions.map((a) => a.licenceId), [licenceIds[4], licenceIds[3], licenceIds[2]]);
+});
+
 test('EXPIRY_REMINDER_DAYS=0 uses one day in both admin and reminders', async (t) => {
   const resend = await startResend(t);
   const { adminBase } = await startServer(t, {
