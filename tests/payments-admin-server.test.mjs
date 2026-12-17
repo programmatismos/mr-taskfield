@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import http from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -112,6 +113,7 @@ async function startServer(t, { resendPort = null, env = {} } = {}) {
   return {
     base: `http://127.0.0.1:${port}`,
     adminBase: `http://127.0.0.1:${port}${ADMIN_PATH}`,
+    dataDir,
   };
 }
 
@@ -372,6 +374,35 @@ test('the admin action log keeps only the newest entries up to the limit', async
   const overview = await json(await admin('/api/overview'));
   assert.equal(overview.actions.length, 3, 'the overview returns only the newest entries');
   assert.deepEqual(overview.actions.map((a) => a.licenceId), [licenceIds[4], licenceIds[3], licenceIds[2]]);
+});
+
+test('the admin action log deletes old rows and keeps new rows', async (t) => {
+  const { adminBase, dataDir } = await startServer(t, { env: { ADMIN_ACTION_RETENTION_DAYS: '1' } });
+  const admin = await adminLogin(adminBase);
+  const logRevoke = async (email) => {
+    const issued = await json(await admin('/api/licences', {
+      method: 'POST',
+      body: { customerEmail: email, seats: 1 },
+    }), 201);
+    await json(await admin(`/api/licences/${issued.licence.id}/revoke`, { method: 'POST', body: {} }));
+    return issued.licence.id;
+  };
+
+  const firstNew = await logRevoke('first@example.com');
+  const oldAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const db = new DatabaseSync(path.join(dataDir, 'app.db'));
+  try {
+    db.prepare(`INSERT INTO admin_actions (id, created_at, action, order_id, licence_id, customer_email, reason)
+      VALUES (?,?,?,?,?,?,?)`).run('act-old-row', oldAt, 'revoke', null, 'lic-old', 'old@example.com', 'Old action');
+  } finally {
+    db.close();
+  }
+
+  const secondNew = await logRevoke('second@example.com');
+  const overview = await json(await admin('/api/overview'));
+  const ids = overview.actions.map((a) => a.licenceId);
+  assert.equal(ids.includes('lic-old'), false, 'the old row must be deleted');
+  assert.deepEqual(ids, [secondNew, firstNew], 'new rows must stay');
 });
 
 test('EXPIRY_REMINDER_DAYS=0 uses one day in both admin and reminders', async (t) => {
