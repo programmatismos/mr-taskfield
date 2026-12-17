@@ -22,7 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { db, HttpError, tx } from './db.js';
-import { signLicenseKey } from './account.js';
+import { keyForLicence, sendResendEmail } from './licence-helpers.js';
 import { cancelLicenceRecoverySends } from './licence-email.js';
 import { enforceSeats } from './auth.js';
 
@@ -245,8 +245,6 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
   }
 
   /* ---------- licences ---------- */
-
-  const keyForLicence = (row) => signLicenseKey({ id: row.id, plan: row.plan, seats: row.seats, exp: row.expires_at });
 
   function insertLicence({ customer_email, seats, expires_at, order_id }) {
     const id = `lic-${randomUUID()}`;
@@ -992,38 +990,18 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       if (claimed.status !== 'paid') throw new HttpError(400, `This order is ${claimed.status}; only a paid order can have its key emailed`);
       throw new HttpError(400, 'This order has no active licence to email');
     }
-    let response;
     try {
-      response = await fetch(`${email.apiBase}/emails`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${email.apiKey}`,
-          'content-type': 'application/json',
-          accept: 'application/json',
-          'idempotency-key': claimKey,
-        },
-        body: JSON.stringify({
-          from: email.from,
-          to: [claimed.customer_email],
-          subject: 'Your Mr. TaskField licence key',
-          text: licenceEmailText(claimed, licence, keyForLicence(licence)),
-        }),
-        signal: AbortSignal.timeout(20_000),
+      await sendResendEmail(email, {
+        to: claimed.customer_email,
+        subject: 'Your Mr. TaskField licence key',
+        text: licenceEmailText(claimed, licence, keyForLicence(licence)),
+        idempotencyKey: claimKey,
       });
     } catch (err) {
-      // The request may have reached Resend. Keep the claim key for the retry.
-      const message = `Could not reach Resend: ${err.message}`;
-      releaseLicenceEmail(orderId, message, { keepKey: true });
-      throw new HttpError(502, message);
-    }
-    let data = {};
-    try { data = await response.json(); } catch { /* not JSON */ }
-    if (!response.ok) {
-      const detail = typeof data?.message === 'string' ? data.message : (typeof data?.error === 'string' ? data.error : '');
-      const message = `Resend did not send the email (${response.status})${detail ? `: ${detail}` : ''}`;
-      // Resend answered with an error, so no email went out. The next try gets a new key.
-      releaseLicenceEmail(orderId, message);
-      throw new HttpError(502, message);
+      // A network error may have reached Resend, so keep the claim key for the retry.
+      // Resend answering with an error means no email went out; the next try gets a new key.
+      releaseLicenceEmail(orderId, err.message, { keepKey: !err.reached });
+      throw new HttpError(502, err.message);
     }
     const stamp = now();
     db.prepare(`UPDATE admin_orders SET email_sent_at = ?, email_claim_at = NULL, email_claim_key = NULL,

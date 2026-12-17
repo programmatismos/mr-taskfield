@@ -1,5 +1,5 @@
 import { db } from './db.js';
-import { signLicenseKey } from './account.js';
+import { keyForLicence, hasAdminLicences, sendResendEmail } from './licence-helpers.js';
 
 const envInt = (name, fallback, min = 1) => {
   const raw = process.env[name];
@@ -12,8 +12,6 @@ const envInt = (name, fallback, min = 1) => {
 export const expiryReminderDays = () => envInt('EXPIRY_REMINDER_DAYS', 7);
 const reminderPollMs = () => envInt('EXPIRY_REMINDER_POLL_MS', 60 * 60 * 1000, 10);
 
-const keyForLicence = (row) => signLicenseKey({ id: row.id, plan: row.plan, seats: row.seats, exp: row.expires_at });
-
 function ensureTable() {
   db.exec(`CREATE TABLE IF NOT EXISTS licence_expiry_reminders (
     licence_id TEXT NOT NULL,
@@ -21,12 +19,6 @@ function ensureTable() {
     sent_at TEXT NOT NULL,
     PRIMARY KEY (licence_id, expires_at)
   )`);
-}
-
-function hasAdminLicences() {
-  return Boolean(db.prepare(
-    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'admin_licences'",
-  ).get());
 }
 
 function reminderText(licence, key) {
@@ -49,33 +41,12 @@ function reminderText(licence, key) {
 }
 
 async function sendReminder(emailConfig, licence, key) {
-  let response;
-  try {
-    response = await fetch(`${emailConfig.apiBase}/emails`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${emailConfig.apiKey}`,
-        'content-type': 'application/json',
-        accept: 'application/json',
-        'idempotency-key': `licence-expiry/${licence.id}/${licence.expires_at}`,
-      },
-      body: JSON.stringify({
-        from: emailConfig.from,
-        to: [licence.customer_email],
-        subject: `Your Mr. TaskField licence expires on ${licence.expires_at.slice(0, 10)}`,
-        text: reminderText(licence, key),
-      }),
-      signal: AbortSignal.timeout(20_000),
-    });
-  } catch (err) {
-    throw new Error(`Could not reach Resend: ${err.message}`);
-  }
-  let data = {};
-  try { data = await response.json(); } catch { /* not JSON */ }
-  if (!response.ok) {
-    const detail = typeof data?.message === 'string' ? data.message : (typeof data?.error === 'string' ? data.error : '');
-    throw new Error(`Resend did not send the email (${response.status})${detail ? `: ${detail}` : ''}`);
-  }
+  await sendResendEmail(emailConfig, {
+    to: licence.customer_email,
+    subject: `Your Mr. TaskField licence expires on ${licence.expires_at.slice(0, 10)}`,
+    text: reminderText(licence, key),
+    idempotencyKey: `licence-expiry/${licence.id}/${licence.expires_at}`,
+  });
 }
 
 let activeReminderRun = null;
