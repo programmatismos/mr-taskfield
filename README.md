@@ -255,6 +255,27 @@ order must keep `Key emailed`.
 If the Polar delivery log shows `403`, the secret does not match
 `POLAR_WEBHOOK_SECRET`, or your computer clock is more than 5 minutes off.
 
+## Run the browser smoke test
+
+The browser smoke test (`tests/browser-smoke.spec.mjs`) uses Playwright. Run it
+by itself with:
+
+```bash
+npm run test:browser
+```
+
+It needs Google Chrome or Microsoft Edge. It uses the browser it finds in the
+normal install locations. If your browser is somewhere else, set
+`BROWSER_PATH` to the full path of the browser program:
+
+```bash
+export BROWSER_PATH="/path/to/chrome"
+npm run test:browser
+```
+
+The browser test is not part of `npm test`. Run `npm test` for the unit and
+server tests.
+
 ## License
 
 Mr. TaskField uses the [MIT License](LICENSE). You can use, change and sell it,
