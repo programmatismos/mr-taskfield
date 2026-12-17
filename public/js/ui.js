@@ -7,11 +7,23 @@ export const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
 const overlay = document.getElementById('overlay');
 const toastEl = document.getElementById('toast');
 let toastTimer;
+let toastUntil = 0;
+
+/** True while a toast is on screen and has not reached its end time. */
+export function toastBusy() {
+  return !toastEl.hidden && Date.now() < toastUntil;
+}
+
+/** Milliseconds left for the toast on screen. */
+export function toastRemaining() {
+  return Math.max(0, toastUntil - Date.now());
+}
 
 export function toast(message) {
   toastEl.textContent = message;
   toastEl.hidden = false;
   clearTimeout(toastTimer);
+  toastUntil = Date.now() + 2600;
   toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2600);
 }
 
@@ -32,6 +44,7 @@ export function toastAction(message, label, onAction) {
   });
   toastEl.append(text, btn);
   toastEl.hidden = false;
+  toastUntil = Date.now() + 6000;
   toastTimer = setTimeout(() => { toastEl.hidden = true; }, 6000);
 }
 
