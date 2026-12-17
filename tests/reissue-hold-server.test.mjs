@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,6 +84,7 @@ async function startServer(t) {
   return {
     base: `http://127.0.0.1:${port}`,
     adminBase: `http://127.0.0.1:${port}${ADMIN_PATH}`,
+    dataDir,
   };
 }
 
@@ -144,7 +146,7 @@ async function json(res, expectedStatus = 200) {
 
 // One paid 4-seat order, activated on four signed-in devices.
 async function setupFourSeatAccount(t) {
-  const { base, adminBase } = await startServer(t);
+  const { base, adminBase, dataDir } = await startServer(t);
   const admin = await adminLogin(adminBase);
 
   const created = await json(await admin('/api/orders', {
@@ -170,7 +172,7 @@ async function setupFourSeatAccount(t) {
     devices.push(next);
   }
   assert.equal((await json(await browserFetch(base, first.cookie, '/api/account'))).seatsUsed, 4);
-  return { base, admin, orderId, devices };
+  return { base, admin, adminBase, orderId, devices, dataDir };
 }
 
 test('a reissued smaller key keeps the old four seat limit until activation', async (t) => {
@@ -257,6 +259,34 @@ test('the admin action log records paid edits, reissues, refunds, revokes and En
   assert.equal(entry.customerEmail, EMAIL);
   assert.match(entry.reason, /revoked in the admin portal/i);
   assert.equal(overview.actions[0].action, 'revoke', 'newest action comes first');
+});
+
+test('deactivating an activation still logs a licence row that is already revoked', async (t) => {
+  const { admin, orderId, dataDir } = await setupFourSeatAccount(t);
+  let overview = await json(await admin('/api/overview'));
+  const order = overview.orders.find((o) => o.id === orderId);
+  const licenceId = order.licence.id;
+  const activationId = order.licence.activationId;
+  assert.ok(activationId, 'the paid key is activated on the account');
+
+  // Revoke the admin licence row only, leaving the activation row active.
+  const db = new DatabaseSync(path.join(dataDir, 'app.db'));
+  try {
+    db.prepare("UPDATE admin_licences SET revoked_at = ?, revoked_reason = 'admin' WHERE id = ?")
+      .run(new Date().toISOString(), licenceId);
+  } finally {
+    db.close();
+  }
+
+  await json(await admin(`/api/accounts/${encodeURIComponent(activationId)}/deactivate`, {
+    method: 'POST', body: {},
+  }));
+  overview = await json(await admin('/api/overview'));
+  const entry = overview.actions.find((a) => a.action === 'deactivate');
+  assert.ok(entry, 'deactivation is logged');
+  assert.equal(entry.licenceId, licenceId, 'the log keeps the licence id even when its row was revoked');
+  assert.equal(entry.orderId, orderId);
+  assert.equal(entry.customerEmail, EMAIL);
 });
 
 test('a sync conflict names the device whose version won', async (t) => {

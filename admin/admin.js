@@ -335,7 +335,7 @@ function actionsView(data) {
   const f = state.filters.actions;
   const q = f.q.trim().toLowerCase();
   const matches = (a) => (f.status === 'all' || a.action === f.status)
-    && (!q || haystack([actionLabel(a.action), a.action, a.orderId, a.customerEmail, a.reason]).includes(q));
+    && (!q || haystack([actionLabel(a.action), a.action, a.orderId, a.licenceId, a.customerEmail, a.reason]).includes(q));
   const shown = actions.filter(matches);
   const known = Object.keys(ACTION_LABELS).filter((a) => actions.some((x) => x.action === a));
   const extras = [...new Set(actions.map((a) => a.action))].filter((a) => !known.includes(a));
@@ -347,6 +347,7 @@ function actionsView(data) {
       <td>${esc(fmtDateTime(a.createdAt))}</td>
       <td><span class="badge">${esc(actionLabel(a.action))}</span></td>
       <td>${a.orderId ? `<code>${esc(a.orderId)}</code>` : '<span class="muted">—</span>'}</td>
+      <td>${a.licenceId ? `<code>${esc(a.licenceId)}</code>` : '<span class="muted">—</span>'}</td>
       <td>${a.customerEmail ? esc(a.customerEmail) : '<span class="muted">—</span>'}</td>
       <td>${esc(a.reason)}</td>
     </tr>`).join('');
@@ -354,7 +355,7 @@ function actionsView(data) {
   return `${filterBar({ tab: 'actions', noun: 'actions', placeholder: 'Search action log', options, total: actions.length, shown: shown.length })}
     <div class="table-wrap">
       ${rows ? `<table>
-        <thead><tr><th>Time</th><th>Action</th><th>Order</th><th>Customer</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Time</th><th>Action</th><th>Order</th><th>Licence</th><th>Customer</th><th>Reason</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>` : `<p class="empty">${actions.length ? 'No actions match the search and action filter.' : 'No admin actions recorded yet.'}</p>`}
     </div>`;

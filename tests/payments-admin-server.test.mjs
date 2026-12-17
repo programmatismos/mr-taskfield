@@ -356,6 +356,31 @@ test('licences expiring soon appear in admin attention and email one reminder', 
   assert.match(mail.text, /devices are signed out/);
 });
 
+test('EXPIRY_REMINDER_DAYS=0 uses one day in both admin and reminders', async (t) => {
+  const resend = await startResend(t);
+  const { adminBase } = await startServer(t, {
+    resendPort: resend.port,
+    env: { EXPIRY_REMINDER_DAYS: '0', EXPIRY_REMINDER_POLL_MS: '50' },
+  });
+  const admin = await adminLogin(adminBase);
+  const dateInDays = (n) => new Date(Date.now() + n * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const today = new Date().toISOString().slice(0, 10);
+  const { order: todayOrder } = await createPaidOrder(admin, { seats: 1, amount: 20, expiresAt: today });
+  const { order: laterOrder } = await createPaidOrder(admin, {
+    customerEmail: 'later@example.com', seats: 1, amount: 20, expiresAt: dateInDays(3),
+  });
+
+  const overview = await json(await admin('/api/overview'));
+  assert.deepEqual(overview.attention.expiring.map((l) => l.id), [todayOrder.licence.id]);
+  assert.equal(laterOrder.licence.id === todayOrder.licence.id, false);
+
+  await waitFor(() => resend.sent.length >= 1);
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  assert.equal(resend.sent.length, 1, 'only the licence inside the one-day window gets a reminder');
+  assert.deepEqual(resend.sent[0].body.to, [EMAIL]);
+  assert.match(resend.sent[0].body.text, new RegExp(`Expires: ${today}`));
+});
+
 test('paid-order edits fix customer details, reject amount changes, and reissue on expiry changes', async (t) => {
   const { adminBase } = await startServer(t);
   const admin = await adminLogin(adminBase);

@@ -24,6 +24,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { db, HttpError, tx } from './db.js';
 import { keyForLicence, sendResendEmail } from './licence-helpers.js';
 import { cancelLicenceRecoverySends } from './licence-email.js';
+import { expiryReminderDays } from './licence-reminders.js';
 import { enforceSeats } from './auth.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -1056,7 +1057,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
         db.prepare('UPDATE licenses SET revoked_at = ? WHERE id = ?').run(now(), activationId);
         enforceSeats(row.user_id);
         const user = db.prepare('SELECT email FROM users WHERE id = ?').get(row.user_id);
-        const licence = db.prepare('SELECT * FROM admin_licences WHERE revoked_at IS NULL').all()
+        const licence = db.prepare('SELECT * FROM admin_licences').all()
           .find((l) => sha(keyForLicence(l)) === row.key_hash);
         logAction('deactivate', {
           orderId: licence?.order_id ?? null,
@@ -1142,7 +1143,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
     // stored) count as old.
     const recentCutoff = new Date(Date.now() - UNPAID_GRACE_MS).toISOString();
     const pendingLinks = orders.filter((o) => o.status === 'pending' && o.checkoutUrl);
-    const expiryDays = Math.max(1, Math.floor(Number(process.env.EXPIRY_REMINDER_DAYS || 7)) || 7);
+    const expiryDays = expiryReminderDays();
     const expiryCutoff = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000).toISOString();
     const expiring = licences
       .filter((l) => l.status === 'active' && l.expiresAt && l.expiresAt > stamp && l.expiresAt <= expiryCutoff)

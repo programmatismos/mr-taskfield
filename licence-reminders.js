@@ -12,13 +12,16 @@ const envInt = (name, fallback, min = 1) => {
 export const expiryReminderDays = () => envInt('EXPIRY_REMINDER_DAYS', 7);
 const reminderPollMs = () => envInt('EXPIRY_REMINDER_POLL_MS', 60 * 60 * 1000, 10);
 
+let tableReady = false;
 function ensureTable() {
+  if (tableReady) return;
   db.exec(`CREATE TABLE IF NOT EXISTS licence_expiry_reminders (
     licence_id TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     sent_at TEXT NOT NULL,
     PRIMARY KEY (licence_id, expires_at)
   )`);
+  tableReady = true;
 }
 
 function reminderText(licence, key) {
