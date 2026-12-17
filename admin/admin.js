@@ -1,4 +1,8 @@
-const state = { signedIn: null, data: null, tab: 'orders', editing: null, error: '', message: '' };
+const blankFilters = () => ({ q: '', status: 'all' });
+const state = {
+  signedIn: null, data: null, tab: 'orders', editing: null, error: '', message: '',
+  filters: { orders: blankFilters(), licences: blankFilters(), accounts: blankFilters() },
+};
 
 const app = document.getElementById('app');
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -23,6 +27,22 @@ const badge = (text) => `<span class="badge ${esc(text)}">${esc(text)}</span>`;
 const keyCell = (licence) => (licence
   ? `<code class="key">${esc(licence.key)}</code><button type="button" class="small" data-copy="${esc(licence.key)}">Copy key</button>`
   : '<span class="muted">—</span>');
+
+const haystack = (parts) => parts.filter((v) => v !== null && v !== undefined && v !== '').join(' ').toLowerCase();
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+function filterBar({ tab, noun, placeholder, options, total, shown }) {
+  const f = state.filters[tab];
+  const status = options.some(([value]) => value === f.status) ? f.status : 'all';
+  const opts = options.map(([value, label, count]) => `<option value="${esc(value)}"${status === value ? ' selected' : ''}>${esc(label)} (${count})</option>`).join('');
+  const active = f.q.trim() !== '' || status !== 'all';
+  return `<div class="filters">
+      <input type="search" data-filter="q" value="${esc(f.q)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" autocomplete="off">
+      <select data-filter="status" aria-label="Filter by status">${opts}</select>
+      <span class="muted small">Showing ${shown} of ${total} ${esc(noun)}</span>
+      ${active ? '<button type="button" class="small" data-action="clear-filters">Clear filters</button>' : ''}
+    </div>`;
+}
 
 async function refresh() {
   try {
@@ -96,19 +116,21 @@ function attentionView(data) {
 
 function editRow(o) {
   const paid = o.status === 'paid';
+  // On a paid order the amount and currency stay fixed. Seats and expiry can change:
+  // the old key is revoked and a new key is issued with the new values.
   const dis = paid ? ' disabled' : '';
   const expires = o.expiresAt ? String(o.expiresAt).slice(0, 10) : '';
   const amount = (Number(o.amountCents) / 100).toFixed(2);
   return `<tr class="edit-row"><td colspan="8">
     <form class="grid-form edit-form" data-form="edit-order" data-id="${esc(o.id)}">
       <h2>Edit order</h2>
-      ${paid ? '<p class="wide muted small">Seats, amount, currency and expiry are part of the licence key, so they stay fixed on a paid order. To change them, refund this order and make a new one. If you change the email, you can then send the key to the new address.</p>' : ''}
+      ${paid ? '<p class="wide muted small">On a paid order, changing the seats or expiry revokes the old licence key and issues a new one. The email state clears, so you can then send the new key to the customer. The amount and currency stay fixed; refund this order and make a new one to change them.</p>' : ''}
       <label>Customer email <input name="customerEmail" type="email" required value="${esc(o.customerEmail)}"></label>
       <label>Customer name (optional) <input name="customerName" maxlength="120" value="${esc(o.customerName ?? '')}"></label>
-      <label>Seats <input name="seats" type="number" min="1" max="100" required value="${esc(o.seats)}"${dis}></label>
+      <label>Seats <input name="seats" type="number" min="1" max="100" required value="${esc(o.seats)}"></label>
       <label>Amount <input name="amount" type="number" min="0" step="0.01" required value="${esc(amount)}"${dis}></label>
       <label>Currency <input name="currency" maxlength="3" required value="${esc(o.currency)}"${dis}></label>
-      <label>Licence expires (optional) <input name="expiresAt" type="date" value="${esc(expires)}"${dis}></label>
+      <label>Licence expires (optional) <input name="expiresAt" type="date" value="${esc(expires)}"></label>
       <label class="wide">Notes (optional) <input name="notes" maxlength="1000" value="${esc(o.notes ?? '')}"></label>
       <div class="wide actions">
         <button class="primary" type="submit">Save changes</button>
@@ -121,7 +143,18 @@ function editRow(o) {
 function ordersView(data) {
   const polarOn = Boolean(data.payments?.polar?.checkout);
   const emailOn = Boolean(data.payments?.email);
-  const rows = data.orders.map((o) => {
+  const f = state.filters.orders;
+  const q = f.q.trim().toLowerCase();
+  const orderMatches = (o) => (f.status === 'all' || o.status === f.status)
+    && (!q || haystack([o.customerEmail, o.customerName, o.notes, o.currency, o.status,
+      money(o.amountCents, o.currency), o.providerOrderId, o.checkoutId, o.licence?.key]).includes(q));
+  const shownOrders = data.orders.filter(orderMatches);
+  const orderStatuses = ['pending', 'paid', 'refunded', 'cancelled'];
+  const orderOptions = [
+    ['all', 'All statuses', data.orders.length],
+    ...orderStatuses.map((s) => [s, cap(s), data.orders.filter((o) => o.status === s).length]),
+  ];
+  const rows = shownOrders.map((o) => {
     let actions = '<span class="muted">—</span>';
     if (o.status === 'pending') {
       actions = `<button type="button" class="primary small" data-action="pay-order" data-id="${esc(o.id)}">Mark paid &amp; issue key</button>`
@@ -172,16 +205,28 @@ function ordersView(data) {
       <label class="wide">Notes (optional) <input name="notes" maxlength="1000"></label>
       <div class="wide actions"><button class="primary" type="submit">Add order</button></div>
     </form>
+    ${filterBar({ tab: 'orders', noun: 'orders', placeholder: 'Search orders', options: orderOptions, total: data.orders.length, shown: shownOrders.length })}
     <div class="table-wrap">
       ${rows ? `<table>
         <thead><tr><th>Created</th><th>Customer</th><th>Seats</th><th>Amount</th><th>Expires</th><th>Status</th><th>Licence key</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
-      </table>` : '<p class="empty">No orders yet.</p>'}
+      </table>` : `<p class="empty">${data.orders.length ? 'No orders match the search and status filter.' : 'No orders yet.'}</p>`}
     </div>`;
 }
 
 function licencesView(data) {
-  const rows = data.licences.map((l) => {
+  const f = state.filters.licences;
+  const q = f.q.trim().toLowerCase();
+  const licenceMatches = (l) => (f.status === 'all' || l.status === f.status)
+    && (!q || haystack([l.customerEmail, l.status, l.key, l.activatedBy, l.plan, l.seats, fmtDate(l.expiresAt)]).includes(q));
+  const shownLicences = data.licences.filter(licenceMatches);
+  const known = ['active', 'revoked', 'expired'];
+  const extras = [...new Set(data.licences.map((l) => l.status))].filter((s) => !known.includes(s));
+  const licenceOptions = [
+    ['all', 'All statuses', data.licences.length],
+    ...[...known, ...extras].map((s) => [s, cap(s), data.licences.filter((l) => l.status === s).length]),
+  ];
+  const rows = shownLicences.map((l) => {
     const actions = l.status === 'active'
       ? `<button type="button" class="danger small" data-action="revoke-licence" data-id="${esc(l.id)}">Revoke key</button>`
       : '<span class="muted">—</span>';
@@ -204,16 +249,27 @@ function licencesView(data) {
       <label>Expires (optional) <input name="expiresAt" type="date"></label>
       <div class="actions"><button class="primary" type="submit">Issue licence</button></div>
     </form>
+    ${filterBar({ tab: 'licences', noun: 'licences', placeholder: 'Search licences', options: licenceOptions, total: data.licences.length, shown: shownLicences.length })}
     <div class="table-wrap">
       ${rows ? `<table>
         <thead><tr><th>Created</th><th>Customer</th><th>Seats</th><th>Expires</th><th>Status</th><th>Licence key</th><th>Activated by</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
-      </table>` : '<p class="empty">No licences issued from this portal yet.</p>'}
+      </table>` : `<p class="empty">${data.licences.length ? 'No licences match the search and status filter.' : 'No licences issued from this portal yet.'}</p>`}
     </div>`;
 }
 
 function accountsView(data) {
-  const rows = data.accounts.map((a) => {
+  const f = state.filters.accounts;
+  const q = f.q.trim().toLowerCase();
+  const accountMatches = (a) => (f.status === 'all' || a.plan === f.status)
+    && (!q || haystack([a.email, a.name, a.plan, a.licence?.hint]).includes(q));
+  const shownAccounts = data.accounts.filter(accountMatches);
+  const accountOptions = [
+    ['all', 'All plans', data.accounts.length],
+    ['pro', 'Pro', data.accounts.filter((a) => a.plan === 'pro').length],
+    ['free', 'Free', data.accounts.filter((a) => a.plan === 'free').length],
+  ];
+  const rows = shownAccounts.map((a) => {
     const l = a.licence;
     const action = l
       ? `<button type="button" class="danger small" data-action="deactivate-account" data-id="${esc(l.activationId)}">Deactivate</button>`
@@ -230,11 +286,12 @@ function accountsView(data) {
     </tr>`;
   }).join('');
 
-  return `<div class="table-wrap">
+  return `${filterBar({ tab: 'accounts', noun: 'accounts', placeholder: 'Search accounts', options: accountOptions, total: data.accounts.length, shown: shownAccounts.length })}
+    <div class="table-wrap">
       ${rows ? `<table>
         <thead><tr><th>Account</th><th>Joined</th><th>Plan</th><th>Devices</th><th>Key hint</th><th>Seats</th><th>Licence expires</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
-      </table>` : '<p class="empty">No accounts yet.</p>'}
+      </table>` : `<p class="empty">${data.accounts.length ? 'No accounts match the search and status filter.' : 'No accounts yet.'}</p>`}
     </div>`;
 }
 
@@ -284,11 +341,40 @@ document.addEventListener('submit', (event) => {
       const res = await api(`orders/${encodeURIComponent(orderId)}`, { method: 'PATCH', body: data });
       state.editing = null;
       return res;
-    }, (res) => (res?.emailCleared ? 'Order updated. Use Email key or Resend key to send the key to the new address.' : 'Order updated.'));
+    }, (res) => {
+      if (res?.keyReissued) {
+        return state.data?.payments?.email
+          ? 'Order updated. A new key was issued and the old key is revoked. Use Email key or Resend key to send the new key to the customer.'
+          : 'Order updated. A new key was issued and the old key is revoked.';
+      }
+      return res?.emailCleared ? 'Order updated. Use Email key or Resend key to send the key to the new address.' : 'Order updated.';
+    });
   } else if (kind === 'new-licence') {
     run(async () => { await api('licences', { method: 'POST', body: data }); }, 'Licence issued.');
   }
 });
+
+// Search and status filters. Re-rendering replaces the inputs, so put focus and
+// the caret back in the same field to keep typing smooth.
+function onFilterChange(event) {
+  const el = event.target.closest('[data-filter]');
+  if (!el || !state.signedIn) return;
+  const filters = state.filters[state.tab];
+  if (!filters) return;
+  const key = el.dataset.filter;
+  if (filters[key] === el.value) return;
+  filters[key] = el.value;
+  const caret = el.selectionStart;
+  render();
+  const again = document.querySelector(`[data-filter="${key}"]`);
+  if (!again) return;
+  again.focus();
+  if (typeof caret === 'number' && again.setSelectionRange) {
+    try { again.setSelectionRange(caret, caret); } catch { /* a select has no caret */ }
+  }
+}
+document.addEventListener('input', onFilterChange);
+document.addEventListener('change', onFilterChange);
 
 document.addEventListener('click', (event) => {
   const tab = event.target.closest('[data-tab]');
@@ -324,6 +410,11 @@ document.addEventListener('click', (event) => {
     run(async () => { await api(`orders/${enc}/checkout`, { method: 'POST', body: {} }); }, 'Payment link created. Copy it and send it to the customer.');
   } else if (action === 'email-order') {
     run(async () => api(`orders/${enc}/email`, { method: 'POST', body: {} }), (res) => (res?.sent ? 'Licence key emailed to the customer.' : 'No email was sent.'));
+  } else if (action === 'clear-filters') {
+    state.filters[state.tab] = blankFilters();
+    render();
+    const search = document.querySelector('.filters input[data-filter="q"]');
+    if (search) search.focus();
   } else if (action === 'edit-order') {
     state.editing = id;
     state.error = '';

@@ -130,6 +130,26 @@ button.small { height: 26px; padding: 0 8px; font-size: 12px; }
 .attn-error { display: inline-block; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .attention-recent { margin: 10px 0 0; }
 
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+.filters input[type="search"] { flex: 0 1 280px; }
+.filters select {
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+}
+.filters select:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+
 .edit-row td { background: #fafbfc; }
 .edit-form { padding: 2px 0; }
 .edit-form input:disabled { background: var(--neutral-bg); color: var(--muted); }

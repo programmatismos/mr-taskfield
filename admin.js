@@ -383,16 +383,19 @@ CREATE TABLE IF NOT EXISTS payment_events (
     db.prepare("UPDATE admin_orders SET status = 'cancelled', updated_at = ? WHERE id = ?").run(now(), id);
   }
 
-  // Fix a typo or change details on a pending or paid order. On a paid order the
-  // seats, amount, currency and expiry stay fixed: they are part of the licence
-  // key. Changing the email also moves the licence email address, clears the old
-  // email state, and lets the key be emailed to the new address.
+  // Fix a typo or change details on a pending or paid order. Changing the seats
+  // or expiry of a paid order revokes the old licence key and issues a new one,
+  // because both values are inside the signed key. Changing the email of a paid
+  // order moves the licence email address. Any change that affects the key clears
+  // the old email state, so the key can be emailed again. The amount and currency
+  // stay fixed after payment.
   function updateOrder(id, body = {}) {
     return tx(() => {
       const order = getOrder(id);
       if (order.status !== 'pending' && order.status !== 'paid') {
         throw new HttpError(400, `This order is ${order.status}; only a pending or paid order can be edited`);
       }
+      const paid = order.status === 'paid';
       const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
       const sets = [];
       const args = [];
@@ -409,46 +412,63 @@ CREATE TABLE IF NOT EXISTS payment_events (
       if (has('customerName')) { sets.push('customer_name = ?'); args.push(parseText(body.customerName, 120)); }
       if (has('notes')) { sets.push('notes = ?'); args.push(parseText(body.notes, 1000)); }
 
-      const keyFields = [];
-      if (has('seats')) {
-        const seats = parseSeats(body.seats);
-        if (seats !== order.seats) keyFields.push(['seats', seats]);
-      }
+      const newSeats = has('seats') ? parseSeats(body.seats) : order.seats;
+      const newExpires = has('expiresAt') ? parseExpiry(body.expiresAt) : order.expires_at;
+      const seatsChanged = newSeats !== order.seats;
+      const expiryChanged = newExpires !== order.expires_at;
       if (has('amount')) {
         const cents = parseCents(body.amount);
-        if (cents !== order.amount_cents) keyFields.push(['amount_cents', cents]);
+        if (cents !== order.amount_cents) {
+          if (paid) throw new HttpError(400, 'The amount stays fixed on a paid order. Refund this order and make a new one to change it.');
+          sets.push('amount_cents = ?');
+          args.push(cents);
+        }
       }
       if (has('currency')) {
         const currency = parseCurrency(body.currency);
-        if (currency !== order.currency) keyFields.push(['currency', currency]);
-      }
-      if (has('expiresAt')) {
-        const expiresAt = parseExpiry(body.expiresAt);
-        if (expiresAt !== order.expires_at) keyFields.push(['expires_at', expiresAt]);
-      }
-      if (keyFields.length) {
-        if (order.status === 'paid') {
-          throw new HttpError(400, 'Seats, amount, currency and expiry are part of the licence key, so they stay fixed on a paid order. Refund this order and make a new one to change them.');
+        if (currency !== order.currency) {
+          if (paid) throw new HttpError(400, 'The currency stays fixed on a paid order. Refund this order and make a new one to change it.');
+          sets.push('currency = ?');
+          args.push(currency);
         }
-        for (const [column, value] of keyFields) { sets.push(`${column} = ?`); args.push(value); }
       }
 
-      let emailCleared = false;
-      if (order.status === 'paid' && emailChanged) {
-        // The next key email goes to the new address, so start with a clean state
-        // and a new Resend idempotency key.
-        sets.push('email_sent_at = NULL', 'email_error = NULL', 'email_claim_at = NULL', 'email_claim_key = NULL');
-        emailCleared = true;
+      const reissue = paid && (seatsChanged || expiryChanged);
+      if (!paid) {
+        if (seatsChanged) { sets.push('seats = ?'); args.push(newSeats); }
+        if (expiryChanged) { sets.push('expires_at = ?'); args.push(newExpires); }
       }
-      if (!sets.length) return { changed: false, emailCleared: false };
+      if (!sets.length && !reissue) return { changed: false, emailCleared: false, keyReissued: false };
+
       const stamp = now();
+      let emailCleared = false;
+      let licenceId = order.licence_id;
+      if (paid) {
+        // Any change to the key or the address clears the old email state and the
+        // Resend idempotency key, so the key can be sent again.
+        if (reissue) {
+          if (order.licence_id) revokeLicenceRow(order.licence_id, 'reissue');
+          const licence = insertLicence({ customer_email: newEmail, seats: newSeats, expires_at: newExpires, order_id: order.id });
+          licenceId = licence.id;
+          sets.push('licence_id = ?', 'seats = ?', 'expires_at = ?');
+          args.push(licence.id, newSeats, newExpires);
+        }
+        if (reissue || emailChanged) {
+          sets.push('email_sent_at = NULL', 'email_error = NULL', 'email_claim_at = NULL', 'email_claim_key = NULL');
+          emailCleared = true;
+        }
+      }
+
       sets.push('updated_at = ?');
       args.push(stamp, id);
       db.prepare(`UPDATE admin_orders SET ${sets.join(', ')} WHERE id = ?`).run(...args);
-      if (order.status === 'paid' && emailChanged && order.licence_id) {
+      if (paid && emailChanged && !reissue && order.licence_id) {
         db.prepare('UPDATE admin_licences SET customer_email = ? WHERE id = ?').run(newEmail, order.licence_id);
       }
-      return { changed: true, emailCleared };
+      if (reissue) {
+        console.log(`[payments] Order ${order.id} edited: old key revoked and a new key issued (${newSeats} seats, expires ${newExpires ? newExpires.slice(0, 10) : 'never'})`);
+      }
+      return { changed: true, emailCleared, keyReissued: reissue, licenceId };
     });
   }
 

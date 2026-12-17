@@ -54,13 +54,17 @@ Open `http://127.0.0.1:4178/your-secret-path/` and sign in with the password.
 The Orders tab records orders by hand; marking an order paid issues its licence
 key. Pending and paid orders have an **Edit** button to fix a typo in the
 customer email or change the name or notes. On a pending order you can also
-change the seats, amount, currency and expiry. On a paid order those stay fixed
-because they are part of the licence key; changing the email also lets you send
-the key to the new address. With Polar connected (see below), a pending order
-can also get a hosted payment link, and payment issues the key by itself. Refunding an order or
+change the seats, amount, currency and expiry. On a paid order you can change
+the seats or expiry: the old key is revoked and a new key is issued, and the
+email state clears so you can send the new key to the customer. Changing the
+email also lets you send the key to a new address. The amount and currency stay
+fixed after payment; refund the order and make a new one to change them. With
+Polar connected (see below), a pending order can also get a hosted payment
+link, and payment issues the key by itself. Refunding an order or
 revoking a key blocks that key and deactivates it. The Licences tab issues and
 revokes keys directly. The Accounts tab lists accounts and their active
-licences. Without the env vars, the admin routes do not exist and the URL shows
+licences. Each tab has a search box and a status filter; the line beside them
+shows how many rows match. Without the env vars, the admin routes do not exist and the URL shows
 the normal app. Put the server behind HTTPS before you use the portal on the
 internet.
 
