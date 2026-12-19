@@ -152,12 +152,27 @@ async function closeRecap(page) {
   }
 }
 
+// The click handler finishes the sync after the click returns, so wait for the
+// saved "last synced" time to change before the test reads the updated state.
+function lastSyncedStamp(page) {
+  return page.evaluate(() => {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith('fields.sync.lastSynced.')) continue;
+      try { return JSON.parse(localStorage.getItem(key))?.at ?? null; } catch { return null; }
+    }
+    return null;
+  });
+}
+
 async function clickSyncNow(page) {
   await openSettings(page, 'sync');
   const card = syncCard(page);
   const button = card.getByRole('button', { name: 'Sync now' });
   await expect(button).toBeVisible();
+  const before = await lastSyncedStamp(page);
   await button.click();
+  await expect.poll(() => lastSyncedStamp(page), { timeout: 15_000 }).not.toBe(before);
   await expect.poll(async () => {
     const text = await card.innerText();
     return !/Checking for updates|Sending \d+ change/.test(text);
