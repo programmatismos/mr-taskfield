@@ -44,9 +44,10 @@
         </div>
         <button id="buy-submit" class="btn btn-primary" type="submit">Continue to secure payment</button>
       </form>
-      <p class="small muted" style="margin:0">Polar is the merchant of record. It handles the card payment, invoice and sales tax. After payment, your licence key is emailed to the address above. Read the <a href="/terms">terms of use</a> and the <a href="/refunds">refund rule</a>.</p>
+      <p class="small muted" style="margin:0">Polar is the merchant of record. It handles the card payment, invoice and sales tax. After payment, your licence key is emailed to the address above. You can ask for a full refund within {{REFUND_DAYS}} days of payment. Read the <a href="/terms">terms of use</a> and the <a href="/refunds">refund rule</a>.</p>
     </section>
-    <p class="small muted" style="margin-top:18px">{{SUPPORT_EMAIL_LINE}}</p>
+    <p class="small muted" style="margin-top:18px"><b>Seller:</b> {{SELLER_DETAILS_LINE}}</p>
+    <p class="small muted" style="margin-top:6px">{{SUPPORT_EMAIL_LINE}}</p>
   </main>
   <script type="module" src="/js/buy.js"></script>
 </body>

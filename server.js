@@ -87,6 +87,28 @@ const SUPPORT_EMAIL = (() => {
 })();
 if (!SUPPORT_EMAIL) console.warn('[support] SUPPORT_EMAIL is not set; legal pages show no contact address');
 
+/*
+ * Seller name and address shown on the legal, support and Buy pages. Public
+ * pages need a real seller, so a missing half shows a clear message and the
+ * startup log warns. REFUND_DAYS is the window shown in the refund rule.
+ */
+const SELLER_NAME = String(process.env.SELLER_NAME || '').trim().slice(0, 120);
+const SELLER_ADDRESS = String(process.env.SELLER_ADDRESS || '').trim().slice(0, 200);
+if (!SELLER_NAME || !SELLER_ADDRESS) {
+  console.warn('[legal] SELLER_NAME and SELLER_ADDRESS are not both set; legal pages show no seller name and address');
+}
+const REFUND_DAYS = (() => {
+  const raw = process.env.REFUND_DAYS;
+  if (raw === undefined || String(raw).trim() === '') return 14;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 3650) {
+    console.warn('[refund] REFUND_DAYS must be a whole number from 1 to 3650; using 14');
+    return 14;
+  }
+  return value;
+})();
+console.log(`[legal] Refund window: ${REFUND_DAYS} days`);
+
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
@@ -95,6 +117,11 @@ function supportEmailLineHtml() {
   if (!SUPPORT_EMAIL) return '<span class="muted">Support email is not set on this server.</span>';
   const email = escapeHtml(SUPPORT_EMAIL);
   return `Email <a href="mailto:${email}">${email}</a>.`;
+}
+
+function sellerDetailsHtml() {
+  if (!SELLER_NAME || !SELLER_ADDRESS) return '<span class="muted">Seller name and address are not set on this server.</span>';
+  return `${escapeHtml(SELLER_NAME)}, ${escapeHtml(SELLER_ADDRESS)}`;
 }
 
 function callerIp(req) {
@@ -911,10 +938,11 @@ async function serveStatic(req, res, pathname) {
     const ext = path.extname(file).toLowerCase();
     const type = MIME[ext] || 'application/octet-stream';
     if (type === MIME['.html']) {
-      const text = data.toString('utf8');
-      if (text.includes('{{SUPPORT_EMAIL_LINE}}')) {
-        data = Buffer.from(text.replaceAll('{{SUPPORT_EMAIL_LINE}}', supportEmailLineHtml()), 'utf8');
-      }
+      let text = data.toString('utf8');
+      if (text.includes('{{SUPPORT_EMAIL_LINE}}')) text = text.replaceAll('{{SUPPORT_EMAIL_LINE}}', supportEmailLineHtml());
+      if (text.includes('{{SELLER_DETAILS_LINE}}')) text = text.replaceAll('{{SELLER_DETAILS_LINE}}', sellerDetailsHtml());
+      if (text.includes('{{REFUND_DAYS}}')) text = text.replaceAll('{{REFUND_DAYS}}', String(REFUND_DAYS));
+      data = Buffer.from(text, 'utf8');
     }
     res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
     res.end(data);

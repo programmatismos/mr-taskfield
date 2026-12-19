@@ -49,6 +49,9 @@ async function startServer(t, extraEnv = {}) {
       RESEND_API_KEY: '',
       MAIL_FROM: '',
       SUPPORT_EMAIL: '',
+      SELLER_NAME: '',
+      SELLER_ADDRESS: '',
+      REFUND_DAYS: '',
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -136,14 +139,22 @@ async function adminLogin(adminBase) {
   return async (urlPath, { method = 'GET', body } = {}) => browserFetch(adminBase, cookie, urlPath, { method, body });
 }
 
-test('legal and support pages show the configured support email without sign-in', async (t) => {
+test('legal and support pages show the configured support email, seller and refund window without sign-in', async (t) => {
   const supportEmail = 'help@mrtaskfield.test';
-  const { base } = await startServer(t, { SUPPORT_EMAIL: supportEmail });
+  const sellerName = 'Taskfield Studio Ltd';
+  const sellerAddress = '12 High Street, Bristol, BS1 1AA, UK';
+  const { base } = await startServer(t, {
+    SUPPORT_EMAIL: supportEmail,
+    SELLER_NAME: sellerName,
+    SELLER_ADDRESS: sellerAddress,
+    REFUND_DAYS: '21',
+  });
   const pages = [
-    ['privacy', ['Privacy policy', 'Delete your account', 'Polar', 'AI keys']],
-    ['terms', ['Terms of use', 'MIT License', 'No warranty and liability', 'refunds']],
-    ['refunds', ['Refund rule', 'Full refund', 'Partial refund', 'consumer law']],
-    ['support', ['Support', 'Bugs and general help', 'Delete your account', 'Reset devices']],
+    ['privacy', ['Privacy policy', 'Delete your account', 'Polar', 'AI keys', sellerName, sellerAddress]],
+    ['terms', ['Terms of use', 'MIT License', 'No warranty and liability', 'refunds', sellerName, sellerAddress, '21-day refund window']],
+    ['refunds', ['Refund rule', 'When you can ask', '21 days of the payment date', 'Full refund', 'Partial refund', 'consumer law', sellerName, sellerAddress]],
+    ['support', ['Support', 'Bugs and general help', 'Delete your account', 'Reset devices', sellerName, sellerAddress]],
+    ['buy', ['Buy Mr. TaskField Pro', 'Polar is the merchant of record', '21 days of payment', sellerName, sellerAddress]],
   ];
   for (const [slug, needles] of pages) {
     const urls = [`/${slug}`, `/${slug}/`, `/${slug}.html`, `/${slug[0].toUpperCase()}${slug.slice(1)}.html`];
@@ -155,7 +166,7 @@ test('legal and support pages show the configured support email without sign-in'
       for (const needle of needles) assert.ok(html.includes(needle), `${urlPath} includes ${needle}`);
       assert.ok(html.includes(`href="mailto:${supportEmail}"`), `${urlPath} has a mailto link`);
       assert.ok(html.includes(`>${supportEmail}</a>`), `${urlPath} shows the support email`);
-      assert.ok(!html.includes('{{SUPPORT_EMAIL_LINE}}'), `${urlPath} has no unreplaced placeholder`);
+      assert.ok(!html.includes('{{'), `${urlPath} has no unreplaced placeholder`);
       assert.ok(!html.includes('github.com/programmatismos/mr-taskfield/issues'), `${urlPath} does not send support to GitHub Issues`);
       assert.ok(!html.includes('payment receipt or licence email'), `${urlPath} does not point to receipt emails`);
       for (const link of ['/privacy', '/terms', '/refunds', '/support']) {
@@ -165,16 +176,18 @@ test('legal and support pages show the configured support email without sign-in'
   }
 });
 
-test('legal and support pages show a clear message when support email is not set', async (t) => {
-  const { base } = await startServer(t, { SUPPORT_EMAIL: '' });
-  for (const slug of ['privacy', 'terms', 'refunds', 'support']) {
+test('legal and support pages show clear messages when support, seller or refund details are not set', async (t) => {
+  const { base } = await startServer(t, { SUPPORT_EMAIL: '', SELLER_NAME: '', SELLER_ADDRESS: '', REFUND_DAYS: 'not-a-number' });
+  for (const slug of ['privacy', 'terms', 'refunds', 'support', 'buy']) {
     for (const urlPath of [`/${slug}`, `/${slug}/`, `/${slug}.html`]) {
       const res = await fetch(`${base}${urlPath}`);
       assert.equal(res.status, 200, urlPath);
       const html = await res.text();
       assert.ok(html.includes('Support email is not set on this server.'), `${urlPath} explains the missing email`);
+      assert.ok(html.includes('Seller name and address are not set on this server.'), `${urlPath} explains the missing seller`);
       assert.ok(!html.includes('mailto:'), `${urlPath} has no broken mailto link`);
-      assert.ok(!html.includes('{{SUPPORT_EMAIL_LINE}}'), `${urlPath} has no unreplaced placeholder`);
+      assert.ok(!html.includes('{{'), `${urlPath} has no unreplaced placeholder`);
+      if (['terms', 'refunds', 'buy'].includes(slug)) assert.ok(html.includes('14 days') || html.includes('14-day'), `${urlPath} uses the default refund window`);
     }
   }
 });
