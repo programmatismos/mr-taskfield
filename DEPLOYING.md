@@ -117,6 +117,9 @@ POLAR_SUCCESS_URL=https://tasks.example.com/
 RESEND_API_KEY=re_...
 MAIL_FROM=Mr. TaskField <licences@example.com>
 
+# Support inbox shown on the Support, Privacy, Terms and Refund pages
+SUPPORT_EMAIL=support@example.com
+
 # Optional
 ADMIN_ACTION_LOG_LIMIT=200
 ADMIN_ACTION_RETENTION_DAYS=180
@@ -135,6 +138,9 @@ Keep `LICENSE_SECRET` and `KEY_ENCRYPTION_SECRET` safe. If you change
 
 Set `PUBLIC_URL` to your public HTTPS address. Sign-in links use this address.
 If `PUBLIC_URL` is missing or not HTTPS, hosted sign-in is off.
+Set `SUPPORT_EMAIL` to a private inbox you check. The Support, Privacy, Terms
+and Refund pages show it as a `mailto:` link. If it is empty or invalid, those
+pages say the support email is not set on this server.
 Set `TRUST_PROXY=1` because Caddy is one proxy hop in front of the app. Leave
 `AUTH_DEV` unset. Leave `POLAR_SERVER` unset to use live Polar payments.
 

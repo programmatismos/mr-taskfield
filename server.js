@@ -71,6 +71,32 @@ const PUBLIC_URL = (() => {
 })();
 const PUBLIC_URL_IS_HTTPS = PUBLIC_URL.startsWith('https://');
 
+/*
+ * Private support inbox shown on the legal and support pages. Keep it as one
+ * setting so every page gives the same address. An empty or invalid value
+ * shows a clear message instead of a broken mailto link.
+ */
+const SUPPORT_EMAIL = (() => {
+  const raw = String(process.env.SUPPORT_EMAIL || '').trim();
+  if (!raw) return '';
+  if (raw.length > 254 || !/^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/.test(raw)) {
+    console.warn('[support] SUPPORT_EMAIL is not a valid email address; legal pages show no contact address');
+    return '';
+  }
+  return raw;
+})();
+if (!SUPPORT_EMAIL) console.warn('[support] SUPPORT_EMAIL is not set; legal pages show no contact address');
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+function supportEmailLineHtml() {
+  if (!SUPPORT_EMAIL) return '<span class="muted">Support email is not set on this server.</span>';
+  const email = escapeHtml(SUPPORT_EMAIL);
+  return `Email <a href="mailto:${email}">${email}</a>.`;
+}
+
 function callerIp(req) {
   const socket = req.socket.remoteAddress || 'unknown';
   if (!TRUST_PROXY) return socket;
@@ -830,18 +856,27 @@ async function serveStatic(req, res, pathname) {
     res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('Bad request');
     return;
   }
-  const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const rawRel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const legalSlug = rawRel.match(/^(privacy|terms|refunds|support)(?:\.html)?\/?$/i)?.[1];
+  const rel = legalSlug ? `${legalSlug.toLowerCase()}.html` : rawRel;
   const file = path.resolve(PUBLIC, rel);
   if (!file.startsWith(PUBLIC + path.sep) && file !== path.join(PUBLIC, 'index.html')) {
     res.writeHead(403).end('Forbidden');
     return;
   }
   try {
-    const data = await fs.readFile(file);
-    res.writeHead(200, {
-      'content-type': MIME[path.extname(file)] || 'application/octet-stream',
-      'cache-control': 'no-store',
-    });
+    let data = await fs.readFile(file);
+    // Replace by file type, not by URL, so every path form gets the email
+    // (with or without .html, and any letter case on Windows).
+    const ext = path.extname(file).toLowerCase();
+    const type = MIME[ext] || 'application/octet-stream';
+    if (type === MIME['.html']) {
+      const text = data.toString('utf8');
+      if (text.includes('{{SUPPORT_EMAIL_LINE}}')) {
+        data = Buffer.from(text.replaceAll('{{SUPPORT_EMAIL_LINE}}', supportEmailLineHtml()), 'utf8');
+      }
+    }
+    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
     res.end(data);
   } catch {
     const html = await fs.readFile(path.join(PUBLIC, 'index.html'));

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy policy — Mr. TaskField</title>
+  <meta name="description" content="How Mr. TaskField stores and deletes your data.">
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script>
+    try {
+      var savedTheme = localStorage.getItem('fields.theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+    } catch (e) { /* storage blocked: stay light */ }
+  </script>
+</head>
+<body>
+  <main class="legal-shell">
+    <nav class="legal-nav" aria-label="Legal and support">
+      <a href="/">Mr. TaskField</a>
+      <a href="/privacy" aria-current="page">Privacy</a>
+      <a href="/terms">Terms</a>
+      <a href="/refunds">Refunds</a>
+      <a href="/support">Support</a>
+    </nav>
+    <h1>Privacy policy</h1>
+    <p class="small muted">Last updated: 17 December 2026</p>
+    <p>Mr. TaskField is a task app. This policy says what data the service stores, why, and how to remove it.</p>
+
+    <h2>What we store</h2>
+    <ul>
+      <li><b>Account:</b> your email address, display name if you add one, sign-in tokens, session records, device names and licence activation details.</li>
+      <li><b>Your work:</b> fields, tasks, steps, notes, dependency links, dates and reminders. Signed-in accounts sync this work between their devices.</li>
+      <li><b>AI keys:</b> the provider, label, model, last four characters, and your key encrypted at rest. When you ask for a draft, the prompt goes to the provider you chose under their privacy policy. Mr. TaskField does not save the draft.</li>
+      <li><b>Orders and payments:</b> order and licence status, customer name and email, amount, currency, refunds and tax records. Polar handles card payments as merchant of record and keeps its own payment records.</li>
+      <li><b>Error log:</b> errors the app reports to the server, with the message, stack, page address, browser, app version and account id.</li>
+      <li><b>Local mode:</b> without sign-in, your data stays in the SQLite file on your computer and is not sent to this service.</li>
+    </ul>
+
+    <h2>Why we use it</h2>
+    <ul>
+      <li>To run the app, sync your devices, sign you in and send sign-in and licence emails.</li>
+      <li>To check licences, handle orders and refunds, and meet tax and accounting duties.</li>
+      <li>To call the AI provider you chose, fix errors, prevent abuse and answer support requests.</li>
+    </ul>
+    <p>We do not sell your data. We share it only with the providers that run the service: the server host, Polar for payments, Resend for email, and the AI provider you select.</p>
+
+    <h2>How long we keep it</h2>
+    <p>Account data stays until you delete your account. Deleting your account removes it from the active database at once and clears your entries in the client error log. Old server backups may keep copies until they rotate out. We keep order, licence and tax records as long as the law requires.</p>
+
+    <h2>Delete your account</h2>
+    <p>Sign in, open <b>Settings → Profile</b>, click <b>Delete account…</b> and type your email address to confirm. This signs out every device and deletes your account, fields, tasks, steps, notes, links, saved AI keys, agent tokens, devices, preferences and licence activation. It cannot be undone. You can still activate the same licence key on a new account if it has not been revoked or expired.</p>
+    <p>To remove local-mode data, delete the app's data folder on your computer. Use <b>Settings → Backup → Export to a file</b> before you delete anything if you want a copy.</p>
+
+    <h2>Your choices</h2>
+    <p>You can export your work in Settings, change your display name, remove AI keys and devices, or delete your account at any time. For other privacy requests, contact support by email:</p>
+    <p>{{SUPPORT_EMAIL_LINE}}</p>
+    <p><a href="/support">Support</a> · <a href="/terms">Terms</a> · <a href="/refunds">Refund rule</a></p>
+  </main>
+</body>
+</html>

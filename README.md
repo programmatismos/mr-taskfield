@@ -29,7 +29,8 @@ npm run dev
 To deploy on a small Linux server with HTTPS, systemd and SQLite backups, read
 [DEPLOYING.md](DEPLOYING.md). When you host behind an HTTPS proxy, set
 `PUBLIC_URL` to your public HTTPS address and set `RESEND_API_KEY` and
-`MAIL_FROM` so sign-in links are sent by email.
+`MAIL_FROM` so sign-in links are sent by email. Set `SUPPORT_EMAIL` to the
+private inbox shown on the Support, Privacy, Terms and Refund pages.
 
 ## Run the desktop app
 
@@ -152,6 +153,8 @@ export POLAR_SUCCESS_URL="https://..."     # optional page after payment
 # optional: email the licence key with Resend
 export RESEND_API_KEY="re_..."
 export MAIL_FROM="Mr. TaskField <licences@your-domain>"
+# optional: private support inbox shown on legal and support pages
+export SUPPORT_EMAIL="support@your-domain"
 npm start
 ```
 
