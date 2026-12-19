@@ -35,9 +35,10 @@ function css(name, fallback) {
 
 /* One node per field, one per task, one edge per "depends on" link. */
 function buildElements() {
-  const color = new Map((store.fields || []).map((f) => [f.id, f.color || '#9aa3b2']));
+  const ownFields = (store.fields || []).filter((f) => !f.readOnly);
+  const color = new Map(ownFields.map((f) => [f.id, f.color || '#9aa3b2']));
   const elements = [];
-  for (const f of store.fields || []) {
+  for (const f of ownFields) {
     elements.push({ data: { id: `f:${f.id}`, name: `${f.emoji ? `${f.emoji} ` : ''}${f.name}`, color: color.get(f.id), tone: 'field', fieldId: f.id } });
   }
   const taskIds = new Set();

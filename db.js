@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createStorage } from './storage/sqlite-node.js';
 
@@ -123,10 +123,12 @@ for (const [column, type] of [
   ['updated_at', 'TEXT'], ['rev', 'INTEGER NOT NULL DEFAULT 0'], ['deleted_at', 'TEXT'], ['user_id', 'TEXT'],
   ['priority_urgency', 'INTEGER'],
   ['emoji', 'TEXT'],
+  ['share_token', 'TEXT'],
 ]) {
   if (!columnsOf('fields').includes(column)) db.exec(`ALTER TABLE fields ADD COLUMN ${column} ${type}`);
 }
 db.exec('UPDATE fields SET updated_at = created_at WHERE updated_at IS NULL');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fields_share_token ON fields(share_token) WHERE share_token IS NOT NULL');
 
 // Rows written before accounts existed belong to the local user. Idempotent: it
 // only ever touches rows that still have no owner.
@@ -325,7 +327,7 @@ export function getState() {
   const userId = uid();
   const fields = db.prepare('SELECT * FROM fields WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at, rowid').all(userId).map((f) => ({
     id: f.id, name: f.name, description: f.description, color: f.color, emoji: f.emoji ?? null,
-    priorityUrgency: f.priority_urgency ?? null, createdAt: f.created_at, rev: f.rev ?? 0,
+    priorityUrgency: f.priority_urgency ?? null, shareToken: f.share_token ?? null, createdAt: f.created_at, rev: f.rev ?? 0,
   }));
   const tasks = db.prepare('SELECT * FROM tasks WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at, rowid').all(userId).map(camelTask);
   const steps = db.prepare(`SELECT s.* FROM task_steps s JOIN tasks t ON t.id = s.task_id
@@ -393,10 +395,60 @@ export function deleteField(id) {
     db.prepare(`DELETE FROM task_dependencies
       WHERE task_id IN (SELECT id FROM tasks WHERE field_id = ? AND user_id = ?)
          OR depends_on_task_id IN (SELECT id FROM tasks WHERE field_id = ? AND user_id = ?)`).run(id, userId, id, userId);
-    db.prepare('UPDATE fields SET deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND user_id = ?')
+    // Deleting a field also turns off its public link and viewer list, so an undo starts private.
+    db.prepare('UPDATE fields SET share_token = NULL, deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND user_id = ?')
       .run(stamp, stamp, id, userId);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'field_viewers'").get()) {
+      db.prepare(`DELETE FROM field_viewers WHERE field_id = ?
+        AND EXISTS (SELECT 1 FROM fields WHERE id = ? AND user_id = ?)`).run(id, id, userId);
+    }
     return { deleted: id };
   });
+}
+
+/**
+ * Turns the read-only public link for a field on or off. The token is an
+ * unguessable path part; it is not a sync row, so it does not change rev or
+ * push other devices around.
+ */
+export function setFieldShare(id, shared) {
+  const userId = uid();
+  const f = db.prepare('SELECT id, share_token FROM fields WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(id, userId);
+  if (!f) throw new HttpError(404, 'Field not found');
+  if (!shared) {
+    db.prepare('UPDATE fields SET share_token = NULL WHERE id = ? AND user_id = ?').run(id, userId);
+    return null;
+  }
+  if (f.share_token) return f.share_token;
+  const token = randomBytes(24).toString('hex');
+  db.prepare('UPDATE fields SET share_token = ? WHERE id = ? AND user_id = ?').run(token, id, userId);
+  return token;
+}
+
+/**
+ * The read-only public view of one shared field. It returns only the field
+ * and its live tasks with steps; notes, reminders, other fields and account
+ * details never leave the server here.
+ */
+export function getPublicField(token) {
+  if (typeof token !== 'string' || !/^[a-f0-9]{48}$/.test(token)) return null;
+  const f = db.prepare('SELECT * FROM fields WHERE share_token = ? AND deleted_at IS NULL').get(token);
+  if (!f) return null;
+  const stepQuery = db.prepare('SELECT title, estimated_minutes, done FROM task_steps WHERE task_id = ? ORDER BY position, rowid');
+  // Only the data the public share page shows; no scores, durations, ids or timestamps.
+  const tasks = db.prepare('SELECT * FROM tasks WHERE user_id = ? AND field_id = ? AND deleted_at IS NULL ORDER BY created_at, rowid')
+    .all(f.user_id, f.id).map((t) => ({
+      title: t.title, description: t.description,
+      completedAt: t.completed_at, dueAt: t.due_at,
+      repeatFrequency: t.repeat_frequency, repeatInterval: t.repeat_interval,
+      steps: stepQuery.all(t.id).map((s) => ({ title: s.title, estimatedMinutes: s.estimated_minutes, done: !!s.done })),
+    }));
+  return {
+    field: {
+      name: f.name, description: f.description, color: f.color, emoji: f.emoji ?? null,
+    },
+    tasks,
+  };
 }
 
 /* ---------------- tasks ---------------- */

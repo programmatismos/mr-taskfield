@@ -1,7 +1,7 @@
 import { icon, ATTRS } from './icons.js';
 import {
   store, fieldOf, taskOf, api, averagesFor, dependsOnOf, dependentsOf, blockedInfo,
-  stepsOf, openCountIn, formatDuration, load, priorityWeights,
+  stepsOf, openCountIn, formatDuration, load, priorityWeights, auth,
 } from './store.js';
 import { esc, openDialog, toast } from './ui.js';
 import { offerFieldUndo, offerFieldMixUndo, captureTasks, offerStateUndo } from './undo.js';
@@ -58,6 +58,11 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
     priorityUrgency: existing?.priorityUrgency ?? null,
   };
   let mode = 'form';
+  // The read-only public link for this field; null means private.
+  let shareToken = existing?.shareToken || null;
+  // Accounts allowed to view this field (signed-in owners only).
+  let viewers = [];
+  let viewerMsg = '';
   // Read before the save replaces the store's field object.
   const mixBefore = existing?.priorityUrgency ?? null;
 
@@ -86,6 +91,38 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
   const formBody = () => {
     const own = draft.priorityUrgency !== null;
     const share = own ? draft.priorityUrgency : priorityWeights.urgency;
+    const shareUrl = shareToken ? `${location.origin}/share/${shareToken}` : '';
+    const shareBlock = existing ? `
+    <div class="field-row" data-field-share-block>
+      <label>Public view link</label>
+      <span class="small muted">Anyone with this link can see this field and its tasks, read-only. They cannot change anything. Notes are not shown.</span>
+      ${shareToken ? `
+      <div class="inline" style="gap:8px">
+        <input type="text" readonly data-share-url value="${esc(shareUrl)}" aria-label="Public view link" style="flex:1;min-width:0">
+        <button type="button" class="btn btn-sm" data-share-copy>Copy link</button>
+        <button type="button" class="btn btn-sm btn-danger" data-share-off>Turn off</button>
+      </div>` : `
+      <div><button type="button" class="btn btn-sm" data-share-on>Create public view link</button></div>`}
+    </div>` : '';
+    const viewerBlock = existing ? (!auth.signedIn ? `
+    <div class="field-row" data-field-viewers>
+      <label>Shared with accounts</label>
+      <span class="small muted">Sign in to share this field with another account as a viewer. You can add an email before they sign in.</span>
+    </div>` : `
+    <div class="field-row" data-field-viewers>
+      <label>Shared with accounts (view only)</label>
+      <span class="small muted">Accounts you add can view this field and its tasks. They cannot change anything. You can add an email before that person signs in; they see the field after they sign in. Up to 5 viewers per field and 10 shared fields per account.</span>
+      ${viewers.length ? `<div class="stack" style="gap:6px">${viewers.map((v) => `
+        <div class="spread" style="gap:10px;align-items:center">
+          <span class="small" style="overflow-wrap:anywhere">${esc(v.email)}</span>
+          <button type="button" class="link-btn danger" data-viewer-remove="${esc(v.email)}">Remove</button>
+        </div>`).join('')}</div>` : '<span class="small muted">No accounts added yet.</span>'}
+      <div class="inline" style="gap:8px">
+        <input type="email" data-viewer-email placeholder="Their account email" aria-label="Account email to share with" style="flex:1;min-width:0">
+        <button type="button" class="btn btn-sm" data-viewer-add>Add viewer</button>
+      </div>
+      <span class="small" data-viewer-msg style="color:var(--danger);${viewerMsg ? '' : 'display:none'}">${esc(viewerMsg)}</span>
+    </div>`) : '';
     return `
     <div class="field-row">
       <label for="field-name">Name</label>
@@ -124,6 +161,8 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
              aria-label="Urgency share of this field's priority score" style="width:100%">
       <span class="small muted">Only tasks in this field use this mix.</span>
     </div>
+    ${shareBlock}
+    ${viewerBlock}
     ${averagesBlock}`;
   };
 
@@ -175,7 +214,78 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
         syncSave();
       });
 
-      body.addEventListener('click', (ev) => {
+      body.addEventListener('click', async (ev) => {
+        const viewerMsgEl = () => body.querySelector('[data-viewer-msg]');
+        const showViewerMsg = (text) => {
+          const el = viewerMsgEl();
+          if (!el) return;
+          el.textContent = text;
+          el.style.display = text ? '' : 'none';
+        };
+        const viewerAdd = ev.target.closest('[data-viewer-add]');
+        if (viewerAdd) {
+          const input = body.querySelector('[data-viewer-email]');
+          const email = input?.value.trim() || '';
+          if (!email) {
+            showViewerMsg('Enter the email address of their account');
+            input?.focus();
+            return;
+          }
+          viewerAdd.disabled = true;
+          try {
+            viewers = await api.addFieldViewer(existing.id, email);
+            viewerMsg = '';
+            body.innerHTML = formBody();
+            syncSave();
+            toast('Viewer added');
+          } catch (err) {
+            viewerAdd.disabled = false;
+            showViewerMsg(err.message);
+          }
+          return;
+        }
+        const viewerRemove = ev.target.closest('[data-viewer-remove]');
+        if (viewerRemove) {
+          viewerRemove.disabled = true;
+          try {
+            viewers = await api.removeFieldViewer(existing.id, viewerRemove.dataset.viewerRemove);
+            viewerMsg = '';
+            body.innerHTML = formBody();
+            syncSave();
+            toast('Viewer removed');
+          } catch (err) {
+            viewerRemove.disabled = false;
+            showViewerMsg(err.message);
+          }
+          return;
+        }
+        const shareToggle = ev.target.closest('[data-share-on], [data-share-off]');
+        if (shareToggle) {
+          shareToggle.disabled = true;
+          try {
+            shareToken = await api.setFieldShare(existing.id, shareToggle.hasAttribute('data-share-on'));
+            body.innerHTML = formBody();
+            syncSave();
+            toast(shareToken ? 'Public view link is on' : 'Public view link is off');
+          } catch (err) {
+            shareToggle.disabled = false;
+            toast(err.message);
+          }
+          return;
+        }
+        const copyBtn = ev.target.closest('[data-share-copy]');
+        if (copyBtn) {
+          const input = body.querySelector('[data-share-url]');
+          if (!input) return;
+          input.select();
+          try {
+            await navigator.clipboard.writeText(input.value);
+          } catch {
+            try { document.execCommand('copy'); } catch { /* the text is selected to copy by hand */ }
+          }
+          toast('Link copied');
+          return;
+        }
         const emoji = ev.target.closest('[data-emoji]');
         if (emoji) {
           draft.emoji = emoji.dataset.emoji || null;
@@ -210,6 +320,20 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
           }
         } catch (err) { toast(err.message); }
       });
+
+      if (existing && auth.signedIn) {
+        api.listFieldViewers(existing.id).then((list) => {
+          viewers = list;
+          if (list.length) {
+            body.innerHTML = formBody();
+            syncSave();
+          }
+        }).catch((err) => {
+          viewerMsg = err.message;
+          const msg = body.querySelector('[data-viewer-msg]');
+          if (msg) { msg.textContent = err.message; msg.style.display = ''; }
+        });
+      }
 
       const del = el.querySelector('[data-field-delete]');
       if (del) {

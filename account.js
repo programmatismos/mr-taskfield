@@ -365,6 +365,10 @@ export function deleteAccount(userId, confirmEmail) {
   const hasTable = (name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
 
   tx(() => {
+    if (hasTable('field_viewers')) {
+      db.prepare('DELETE FROM field_viewers WHERE email = ? OR field_id IN (SELECT id FROM fields WHERE user_id = ?)')
+        .run(String(user.email).toLowerCase(), userId);
+    }
     db.prepare(`DELETE FROM task_dependencies WHERE task_id IN (${taskIds}) OR depends_on_task_id IN (${taskIds})`).run(userId, userId);
     db.prepare(`DELETE FROM task_notes WHERE task_id IN (${taskIds})`).run(userId);
     db.prepare(`DELETE FROM task_steps WHERE task_id IN (${taskIds})`).run(userId);

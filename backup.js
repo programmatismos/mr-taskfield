@@ -16,11 +16,14 @@ const FORMAT = 1;
 const MAX_ROWS = 5000;
 
 export function exportBackup() {
+  const state = getState();
   return {
     app: APP,
     format: FORMAT,
     exportedAt: new Date().toISOString(),
-    ...getState(),
+    // Public share links belong to this server, so they stay out of backups.
+    ...state,
+    fields: state.fields.map(({ shareToken, ...field }) => field),
   };
 }
 
@@ -78,8 +81,12 @@ export function importBackup(raw, userId, { replace = false } = {}) {
       const gone = new Date().toISOString();
       db.prepare('UPDATE tasks SET deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE user_id = ? AND deleted_at IS NULL')
         .run(gone, gone, userId);
-      db.prepare('UPDATE fields SET deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE user_id = ? AND deleted_at IS NULL')
+      db.prepare('UPDATE fields SET share_token = NULL, deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE user_id = ? AND deleted_at IS NULL')
         .run(gone, gone, userId);
+      // Viewer access belongs to this server's fields, not to the backup.
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'field_viewers'").get()) {
+        db.prepare('DELETE FROM field_viewers WHERE field_id IN (SELECT id FROM fields WHERE user_id = ?)').run(userId);
+      }
       db.prepare('DELETE FROM task_steps WHERE task_id IN (SELECT id FROM tasks WHERE user_id = ?)').run(userId);
       db.prepare('DELETE FROM task_notes WHERE task_id IN (SELECT id FROM tasks WHERE user_id = ?)').run(userId);
       db.prepare(`DELETE FROM task_dependencies
@@ -88,7 +95,7 @@ export function importBackup(raw, userId, { replace = false } = {}) {
     }
 
     const updateField = replace
-      ? db.prepare(`UPDATE fields SET name = ?, description = ?, color = ?, emoji = ?, priority_urgency = ?, created_at = ?, updated_at = ?, deleted_at = NULL, rev = rev + 1
+      ? db.prepare(`UPDATE fields SET name = ?, description = ?, color = ?, emoji = ?, priority_urgency = ?, created_at = ?, updated_at = ?, deleted_at = NULL, share_token = NULL, rev = rev + 1
           WHERE id = ? AND user_id = ?`)
       : null;
     const updateTask = replace

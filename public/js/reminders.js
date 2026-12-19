@@ -17,10 +17,13 @@ const at = (iso) => new Date(iso).getTime();
 const hasReminder = (t) => !t.completedAt && !t.remindedAt
   && t.reminderMode && t.reminderMode !== 'off' && !!t.reminderAt;
 
+/** A shared field is read-only, so its reminders belong to its owner only. */
+const ownTasks = () => (store.tasks || []).filter((t) => !store.fieldMap.get(t.fieldId)?.readOnly);
+
 /** Reminders whose moment has come and that have not been shown yet. */
 export function dueReminders() {
   const now = Date.now();
-  return (store.tasks || []).filter((t) => hasReminder(t) && at(t.reminderAt) <= now)
+  return ownTasks().filter((t) => hasReminder(t) && at(t.reminderAt) <= now)
     .sort((a, b) => at(a.reminderAt) - at(b.reminderAt));
 }
 
@@ -28,7 +31,7 @@ export function dueReminders() {
 function upcomingReminders(days = 7) {
   const now = Date.now();
   const until = now + days * 86400000;
-  return (store.tasks || []).filter((t) => hasReminder(t) && at(t.reminderAt) > now && at(t.reminderAt) <= until)
+  return ownTasks().filter((t) => hasReminder(t) && at(t.reminderAt) > now && at(t.reminderAt) <= until)
     .sort((a, b) => at(a.reminderAt) - at(b.reminderAt));
 }
 

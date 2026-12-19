@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  getState, createField, updateField, deleteField, createTask, updateTask,
+  getState, createField, updateField, deleteField, setFieldShare, getPublicField, createTask, updateTask,
   deleteTask, restoreTask, restoreField,   completeTask, reopenTask, moveTask, restoreTaskState, setStepDone, addNote, getTaskWithDeps,
   deleteNote, promoteNote, snoozeReminder, markReminded, resumeSeries, bulkTaskAction,
   closeDb, withUser, LOCAL_USER, HttpError, tx, db,
@@ -24,6 +24,7 @@ import { sendLicenceRecoveryEmail } from './licence-email.js';
 import { sendResendEmail } from './licence-helpers.js';
 import { startExpiryReminders, expiryReminderDays } from './licence-reminders.js';
 import { draftFor, applyAiChanges } from './ai.js';
+import { listFieldViewers, addFieldViewer, removeFieldViewer, shareStateFor } from './sharing.js';
 import { exportBackup, importBackup, backupFile } from './backup.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -223,10 +224,23 @@ const send = (res, status, payload) => {
 
 // Every state payload carries the build, so the app never hardcodes its version,
 // and the path of the data file, so Settings can name it.
-function ok(res) { return send(res, 200, withBuild(getState())); }
 function withBuild(state) {
   return { ...state, appVersion: APP_VERSION, buildLabel: BUILD_LABEL, dataFile: backupFile() };
 }
+
+// One state shape for every state response: own rows, account preferences when
+// signed in, and the read-only fields shared with this account. The client can
+// then replace its whole copy instead of keeping old shared rows.
+const EMPTY_SHARED = { fields: [], tasks: [], steps: [], notes: [] };
+function stateFor(actor) {
+  const prefs = actor && !actor.local ? readPreferences(actor.userId) : {};
+  return withBuild({
+    ...getState(),
+    ...prefs,
+    shared: actor && !actor.local ? shareStateFor(actor.userId) : EMPTY_SHARED,
+  });
+}
+function ok(res, actor) { return send(res, 200, stateFor(actor)); }
 
 // Client errors go to one append-only log. Reporting must never fail a request.
 const CLIENT_ERROR_LOG = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'client-errors.log');
@@ -532,12 +546,17 @@ const routes = [
     const cursor = raw === null || raw === '' ? null : Number(raw);
     if (cursor !== null && !Number.isFinite(cursor)) throw new HttpError(400, 'cursor must be a number');
     const limit = Number(url.searchParams.get('limit') ?? 200);
-    return send(res, 200, pullChanges({
+    const result = pullChanges({
       userId: actor.userId,
       deviceId,
       cursor,
       limit: Number.isFinite(limit) ? limit : 200,
-    }));
+    });
+    // Shared rows ride once, on the last page of a pull.
+    return send(res, 200, {
+      ...result,
+      ...(result.hasMore ? {} : { shared: shareStateFor(actor.userId) }),
+    });
   }],
   ['GET', /^\/api\/auth\/devices$/, async (req, res, _params, actor) => {
     if (actor.local) throw new HttpError(401, 'Sign in first');
@@ -656,8 +675,7 @@ const routes = [
 
   // A signed-in account's priority weights ride along with the state, so every
   // device scores the same way. Signed out, the browser keeps its own copy.
-  ['GET', /^\/api\/state$/, async (req, res, _params, actor) => send(res, 200,
-    withBuild({ ...getState(), ...(actor.local ? {} : readPreferences(actor.userId)) }))],
+  ['GET', /^\/api\/state$/, async (req, res, _params, actor) => send(res, 200, stateFor(actor))],
   ['GET', /^\/api\/preferences$/, async (req, res, _params, actor) => {
     if (actor.local) throw new HttpError(401, 'Sign in to read the account settings');
     return send(res, 200, readPreferences(actor.userId));
@@ -729,102 +747,134 @@ const routes = [
     const body = await readBody(req);
     const replace = body.replace === true;
     const result = importBackup(body.data ?? body, actor.userId, { replace });
-    return send(res, 200, { ...getState(), imported: result, ...(replace ? { epoch: dataEpochFor(actor.userId) } : {}) });
+    return send(res, 200, { ...stateFor(actor), imported: result, ...(replace ? { epoch: dataEpochFor(actor.userId) } : {}) });
   }],
-  ['POST', /^\/api\/fields$/, async (req, res) => {
+  ['POST', /^\/api\/fields$/, async (req, res, _params, actor) => {
     const body = await readBody(req);
     if (!String(body.name ?? '').trim()) throw new HttpError(400, 'A field needs a name');
     createField({ name: String(body.name).trim(), description: body.description, color: body.color, emoji: body.emoji, priorityUrgency: body.priorityUrgency });
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['PATCH', /^\/api\/fields\/([^/]+)$/, async (req, res, [id]) => {
+  ['PATCH', /^\/api\/fields\/([^/]+)$/, async (req, res, [id], actor) => {
     updateField(id, await readBody(req));
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['DELETE', /^\/api\/fields\/([^/]+)$/, async (req, res, [id]) => {
+  ['DELETE', /^\/api\/fields\/([^/]+)$/, async (req, res, [id], actor) => {
     deleteField(id);
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['POST', /^\/api\/fields\/([^/]+)\/restore$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/fields\/([^/]+)\/restore$/, async (req, res, [id], actor) => {
     restoreField(id);
-    return ok(res);
+    return ok(res, actor);
+  }],
+  // Read-only public link for one field. POST makes or keeps it, DELETE turns it off.
+  ['POST', /^\/api\/fields\/([^/]+)\/share$/, async (req, res, [id]) => {
+    const shareToken = setFieldShare(id, true);
+    return send(res, 200, { ok: true, shareToken });
+  }],
+  ['DELETE', /^\/api\/fields\/([^/]+)\/share$/, async (req, res, [id]) => {
+    setFieldShare(id, false);
+    return send(res, 200, { ok: true, shareToken: null });
+  }],
+  // Per-account viewer access. Only the signed-in owner manages the list, and a
+  // viewer can only read the field through state and sync pull.
+  ['GET', /^\/api\/fields\/([^/]+)\/viewers$/, async (req, res, [id], actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in to share a field with an account');
+    return send(res, 200, { viewers: listFieldViewers(id, actor.userId) });
+  }],
+  ['POST', /^\/api\/fields\/([^/]+)\/viewers$/, async (req, res, [id], actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in to share a field with an account');
+    const body = await readBody(req);
+    return send(res, 200, { viewers: addFieldViewer(id, actor.userId, body.email) });
+  }],
+  ['DELETE', /^\/api\/fields\/([^/]+)\/viewers\/([^/]+)$/, async (req, res, [id, viewerId], actor) => {
+    if (actor.local) throw new HttpError(401, 'Sign in to share a field with an account');
+    return send(res, 200, { viewers: removeFieldViewer(id, actor.userId, viewerId) });
+  }],
+  // Public, read-only view of a shared field. No session is needed; the token is
+  // the only key. It never includes notes, reminders or account data.
+  ['GET', /^\/api\/public\/fields\/([a-f0-9]{48})$/, async (req, res, [token]) => {
+    const shared = getPublicField(token);
+    if (!shared) throw new HttpError(404, 'This shared field is not available');
+    res.setHeader('x-robots-tag', 'noindex, nofollow');
+    return send(res, 200, shared);
   }],
 
-  ['POST', /^\/api\/tasks$/, async (req, res) => {
+  ['POST', /^\/api\/tasks$/, async (req, res, _params, actor) => {
     createTask(await readBody(req));
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['POST', /^\/api\/tasks\/bulk$/, async (req, res) => {
+  ['POST', /^\/api\/tasks\/bulk$/, async (req, res, _params, actor) => {
     const body = await readBody(req);
     const result = bulkTaskAction(body);
-    return send(res, 200, { ...getState(), bulk: result });
+    return send(res, 200, { ...stateFor(actor), bulk: result });
   }],
-  ['PATCH', /^\/api\/tasks\/([^/]+)$/, async (req, res, [id]) => {
+  ['PATCH', /^\/api\/tasks\/([^/]+)$/, async (req, res, [id], actor) => {
     updateTask(id, await readBody(req));
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['DELETE', /^\/api\/tasks\/([^/]+)$/, async (req, res, [id]) => {
+  ['DELETE', /^\/api\/tasks\/([^/]+)$/, async (req, res, [id], actor) => {
     deleteTask(id);
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['POST', /^\/api\/tasks\/([^/]+)\/restore$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/restore$/, async (req, res, [id], actor) => {
     const body = await readBody(req);
     restoreTask(id, body?.dependsOn);
-    return ok(res);
+    return ok(res, actor);
   }],
   // Complete and move answer with the rows they added, so Undo can remove them.
-  ['POST', /^\/api\/tasks\/([^/]+)\/complete$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/complete$/, async (req, res, [id], actor) => {
     const body = await readBody(req);
     const result = completeTask(id, { skip: !!body.skip });
-    return send(res, 200, { ...getState(), created: result.nextTaskId ? [result.nextTaskId] : [] });
+    return send(res, 200, { ...stateFor(actor), created: result.nextTaskId ? [result.nextTaskId] : [] });
   }],
-  ['POST', /^\/api\/tasks\/([^/]+)\/reopen$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/reopen$/, async (req, res, [id], actor) => {
     reopenTask(id);
-    return ok(res);
+    return ok(res, actor);
   }],
   // Undo of a completion: the old values go back with no new occurrence.
-  ['POST', /^\/api\/tasks\/([^/]+)\/state$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/state$/, async (req, res, [id], actor) => {
     restoreTaskState(id, await readBody(req));
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['POST', /^\/api\/tasks\/([^/]+)\/move$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/move$/, async (req, res, [id], actor) => {
     const body = await readBody(req);
     const result = moveTask(id, { fieldId: body.fieldId, copy: !!body.copy, copyDependencies: !!body.copyDependencies });
-    return send(res, 200, { ...getState(), created: result.taskId && result.taskId !== id ? [result.taskId] : [] });
+    return send(res, 200, { ...stateFor(actor), created: result.taskId && result.taskId !== id ? [result.taskId] : [] });
   }],
-  ['POST', /^\/api\/tasks\/([^/]+)\/snooze$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/snooze$/, async (req, res, [id], actor) => {
     snoozeReminder(id);
-    return ok(res);
+    return ok(res, actor);
   }],
   // The reminder was shown, so it never fires for this moment again.
-  ['POST', /^\/api\/tasks\/([^/]+)\/reminded$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/reminded$/, async (req, res, [id], actor) => {
     markReminded(id);
-    return ok(res);
+    return ok(res, actor);
   }],
   // Resuming adds an occurrence; its id comes back so Undo can remove it.
-  ['POST', /^\/api\/tasks\/([^/]+)\/resume-series$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/resume-series$/, async (req, res, [id], actor) => {
     const result = resumeSeries(id);
-    return send(res, 200, { ...getState(), created: result.nextTaskId ? [result.nextTaskId] : [] });
+    return send(res, 200, { ...stateFor(actor), created: result.nextTaskId ? [result.nextTaskId] : [] });
   }],
-  ['POST', /^\/api\/tasks\/([^/]+)\/notes$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/tasks\/([^/]+)\/notes$/, async (req, res, [id], actor) => {
     const body = await readBody(req);
     if (!String(body.body ?? '').trim()) throw new HttpError(400, 'A note needs text');
     addNote(id, String(body.body).trim());
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['DELETE', /^\/api\/notes\/([^/]+)$/, async (req, res, [id]) => {
+  ['DELETE', /^\/api\/notes\/([^/]+)$/, async (req, res, [id], actor) => {
     deleteNote(id);
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['POST', /^\/api\/notes\/([^/]+)\/promote$/, async (req, res, [id]) => {
+  ['POST', /^\/api\/notes\/([^/]+)\/promote$/, async (req, res, [id], actor) => {
     const body = await readBody(req);
     promoteNote(id, body.mode);
-    return ok(res);
+    return ok(res, actor);
   }],
-  ['PATCH', /^\/api\/steps\/([^/]+)$/, async (req, res, [id]) => {
+  ['PATCH', /^\/api\/steps\/([^/]+)$/, async (req, res, [id], actor) => {
     const body = await readBody(req);
     setStepDone(id, !!body.done);
-    return ok(res);
+    return ok(res, actor);
   }],
 
   /* ---------- agent API ----------
@@ -1055,30 +1105,42 @@ if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
   }
 }
 
+async function handleHealth(req, res) {
+  if (req.method !== 'GET') {
+    res.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', allow: 'GET' })
+      .end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
+    return;
+  }
+  try {
+    // Read the schema, not only the connection, so a closed or broken database fails here.
+    const row = db.prepare('SELECT 1 AS ok FROM sqlite_master LIMIT 1').get();
+    if (!row || Number(row.ok) !== 1) throw new Error('Database check returned no answer');
+    send(res, 200, { ok: true, status: 'up', database: 'ok', version: APP_VERSION });
+  } catch (err) {
+    console.error(`[health] Database check failed: ${err.message}`);
+    send(res, 503, { ok: false, status: 'down', database: 'down', version: APP_VERSION });
+  }
+}
+
 async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || HOST}`);
   const pathname = url.pathname;
 
   if (pathname === '/health') {
-    if (req.method !== 'GET') {
-      res.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', allow: 'GET' })
-        .end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
-      return;
-    }
-    try {
-      // Read the schema, not only the connection, so a closed or broken database fails here.
-      const row = db.prepare('SELECT 1 AS ok FROM sqlite_master LIMIT 1').get();
-      if (!row || Number(row.ok) !== 1) throw new Error('Database check returned no answer');
-      send(res, 200, { ok: true, status: 'up', database: 'ok', version: APP_VERSION });
-    } catch (err) {
-      console.error(`[health] Database check failed: ${err.message}`);
-      send(res, 503, { ok: false, status: 'down', database: 'down', version: APP_VERSION });
-    }
+    await handleHealth(req, res);
     return;
   }
 
   if (adminPortal && await adminPortal.handle(req, res, pathname)) return;
   if (adminPortal && await adminPortal.handleWebhook(req, res, pathname)) return;
+
+  // The read-only public page for a shared field. The page reads the token from
+  // its address, then asks the public API for the data.
+  if (/^\/share(?:\/[^/]+)?\/?$/.test(pathname)) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+    res.setHeader('x-robots-tag', 'noindex, nofollow');
+    return serveStatic(req, res, '/share.html');
+  }
 
   if (!pathname.startsWith('/api/')) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
@@ -1108,8 +1170,11 @@ const server = http.createServer(handleRequest);
 
 /*
  * Optional public edge for a tunnel (PUBLIC_PORT). It answers only for the
- * admin portal and the Polar webhook, so the app, its pages and its API never
- * reach the internet through the tunnel. Every other path gets a plain 404.
+ * admin portal, the Polar webhook, GET /health, the read-only share page and
+ * its public field API, plus the few static files that page needs. The app,
+ * its other pages and its private API never reach the internet through the
+ * tunnel. /health is public and read-only, so an outside uptime checker can
+ * use the tunnel address. Every other path gets a plain 404.
  */
 let publicServer = null;
 if (process.env.PUBLIC_PORT) {
@@ -1122,6 +1187,39 @@ if (process.env.PUBLIC_PORT) {
     publicServer = http.createServer(async (req, res) => {
       try {
         const pathname = new URL(req.url, `http://${req.headers.host || HOST}`).pathname;
+        if (pathname === '/health') {
+          await handleHealth(req, res);
+          return;
+        }
+        // The read-only share page and the files it needs.
+        if (/^\/share(?:\/[^/]+)?\/?$/.test(pathname)) {
+          if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+          res.setHeader('x-robots-tag', 'noindex, nofollow');
+          await serveStatic(req, res, '/share.html');
+          return;
+        }
+        if (pathname === '/styles.css' || pathname === '/js/share.js' || pathname === '/logo.svg') {
+          if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+          await serveStatic(req, res, pathname);
+          return;
+        }
+        // Public field view for a shared field. The token is the only key.
+        const publicField = pathname.match(/^\/api\/public\/fields\/([a-f0-9]{48})$/);
+        if (publicField) {
+          if (req.method !== 'GET') {
+            send(res, 405, { ok: false, error: 'Method not allowed' });
+            return;
+          }
+          const shared = getPublicField(publicField[1]);
+          if (!shared) {
+            res.writeHead(404, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+              .end(JSON.stringify({ error: 'This shared field is not available' }));
+            return;
+          }
+          res.setHeader('x-robots-tag', 'noindex, nofollow');
+          send(res, 200, shared);
+          return;
+        }
         const base = adminPortal.basePath;
         if (pathname === base || pathname.startsWith(`${base}/`)) {
           await adminPortal.handle(req, res, pathname);
@@ -1141,7 +1239,7 @@ if (process.env.PUBLIC_PORT) {
     });
     publicServer.on('error', (err) => console.error(`[admin] Public edge failed to start: ${err.message}`));
     publicServer.listen(publicPort, HOST, () => {
-      console.log(`[admin] Public edge on http://${HOST}:${publicPort} (admin path and Polar webhook only)`);
+      console.log(`[admin] Public edge on http://${HOST}:${publicPort} (admin path, Polar webhook, /health and public share only)`);
     });
   }
 }

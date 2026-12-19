@@ -105,7 +105,7 @@ const camelTask = (r) => ({
 
 const camelField = (r) => ({
   id: r.id, name: r.name, description: r.description, color: r.color, emoji: r.emoji ?? null,
-  priorityUrgency: r.priority_urgency ?? null,
+  priorityUrgency: r.priority_urgency ?? null, shareToken: r.share_token ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at, rev: r.rev ?? 0,
 });
 
@@ -436,6 +436,10 @@ function applyFieldRow(row, baseRev, userId) {
 
   if (!current) {
     if (baseRev !== 0) throw conflict('field', row.id, null);
+    // An id owned by another account is read-only: never create a copy or shadow it.
+    if (db.prepare('SELECT 1 FROM fields WHERE id = ?').get(row.id)) {
+      throw new Error('This field belongs to another account and is read-only');
+    }
     if (!String(row.name ?? '').trim()) throw new HttpError(400, 'A field needs a name');
     const id = createField({ name: String(row.name).trim(), description: row.description, color: row.color, emoji: row.emoji, priorityUrgency: row.priorityUrgency });
     return { entity: 'field', from: row.id, id, rev: revOf('field', userId, id) };
@@ -462,6 +466,10 @@ function applyTaskRow(row, baseRev, userId) {
 
   if (!current) {
     if (baseRev !== 0) throw conflict('task', row.id, null);
+    // An id owned by another account is read-only: never create a copy or shadow it.
+    if (db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(row.id)) {
+      throw new Error('This task belongs to another account and is read-only');
+    }
     const id = createTask({
       fieldId: row.fieldId,
       title: row.title,

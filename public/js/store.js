@@ -70,7 +70,9 @@ export async function load() {
 function fieldRow(f) {
   return {
     id: f.id, name: f.name, description: f.description, color: f.color, emoji: f.emoji ?? null,
-    priorityUrgency: f.priorityUrgency ?? null, createdAt: f.createdAt, rev: f.rev ?? 0,
+    priorityUrgency: f.priorityUrgency ?? null, shareToken: f.shareToken ?? null,
+    readOnly: !!f.readOnly, sharedBy: f.sharedBy ?? null,
+    createdAt: f.createdAt, rev: f.rev ?? 0,
   };
 }
 
@@ -180,17 +182,50 @@ export function remapId(entity, from, to) {
   index();
 }
 
+function sharedRows(shared) {
+  return {
+    fields: (shared?.fields || []).map(fieldRow),
+    tasks: (shared?.tasks || []).map(taskRow),
+    steps: (shared?.steps || []).map((s) => stepRow(s)),
+    notes: (shared?.notes || []).map((n) => noteRow(n)),
+  };
+}
+
+/** Replaces only the read-only shared fields, tasks and children. Returns true on change. */
+export function applyShared(shared) {
+  const next = sharedRows(shared);
+  const oldTaskIds = new Set(store.tasks
+    .filter((t) => store.fieldMap.get(t.fieldId)?.readOnly)
+    .map((t) => t.id));
+  const before = {
+    fields: store.fields.filter((f) => f.readOnly),
+    tasks: store.tasks.filter((t) => oldTaskIds.has(t.id)),
+    steps: store.steps.filter((s) => oldTaskIds.has(s.taskId)),
+    notes: store.notes.filter((n) => oldTaskIds.has(n.taskId)),
+  };
+  const same = JSON.stringify(before) === JSON.stringify(next);
+  store.fields = [...store.fields.filter((f) => !f.readOnly), ...next.fields];
+  store.tasks = [...store.tasks.filter((t) => !oldTaskIds.has(t.id)), ...next.tasks];
+  store.steps = [...store.steps.filter((s) => !oldTaskIds.has(s.taskId)), ...next.steps];
+  store.deps = store.deps.filter((d) => !oldTaskIds.has(d.taskId));
+  store.notes = [...store.notes.filter((n) => !oldTaskIds.has(n.taskId)), ...next.notes];
+  index();
+  return !same;
+}
+
 export function apply(payload) {
-  // The server stamps every state payload with its package.json version.
+  // The server stamps every state payload with its package.json version and
+  // always includes `shared`, so old shared rows are never kept here.
   if (payload.appVersion) store.appVersion = payload.appVersion;
   if (payload.buildLabel) store.buildLabel = payload.buildLabel;
   if (payload.dataFile) store.dataFile = payload.dataFile;
   adoptPriority(payload);
-  store.fields = payload.fields.map(fieldRow);
-  store.tasks = payload.tasks.map(taskRow);
-  store.steps = payload.steps.map((s) => stepRow(s));
-  store.deps = payload.deps;
-  store.notes = payload.notes.map((n) => noteRow(n));
+  const shared = sharedRows(payload.shared);
+  store.fields = [...payload.fields.map(fieldRow), ...shared.fields];
+  store.tasks = [...payload.tasks.map(taskRow), ...shared.tasks];
+  store.steps = [...payload.steps.map((s) => stepRow(s)), ...shared.steps];
+  store.deps = [...payload.deps];
+  store.notes = [...payload.notes.map((n) => noteRow(n)), ...shared.notes];
   index();
 }
 
@@ -228,6 +263,39 @@ export const api = {
   restoreField: async (id) => {
     if (signedIn() && (await syncApi()).cancelQueuedDelete('field', id)) return { ok: true };
     return request('POST', `/api/fields/${id}/restore`, {});
+  },
+  // Sharing is a server-side link, not a synced row: it does not bump the field
+  // revision and does not wait in the offline queue. The local copy is patched
+  // here so the dialog shows the new state at once.
+  setFieldShare: async (id, shared) => {
+    const res = await fetch(`/api/fields/${id}/share`, { method: shared ? 'POST' : 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'That did not work');
+    const field = store.fields.find((f) => f.id === id);
+    if (field) field.shareToken = data.shareToken ?? null;
+    return data.shareToken ?? null;
+  },
+  listFieldViewers: async (id) => {
+    const res = await fetch(`/api/fields/${id}/viewers`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not load viewers');
+    return data.viewers || [];
+  },
+  addFieldViewer: async (id, email) => {
+    const res = await fetch(`/api/fields/${id}/viewers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not add that viewer');
+    return data.viewers || [];
+  },
+  removeFieldViewer: async (id, viewerEmail) => {
+    const res = await fetch(`/api/fields/${id}/viewers/${encodeURIComponent(viewerEmail)}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not remove that viewer');
+    return data.viewers || [];
   },
   createTask: async (body) => (signedIn() ? (await syncApi()).queueTaskCreate(body) : request('POST', '/api/tasks', body)),
   // One request, one commit: either every selected row changes or none does (§16).
@@ -633,7 +701,7 @@ export function appVersionLabel() {
 }
 
 export const isOpen = (task) => !task.completedAt;
-export const openTasks = () => store.tasks.filter(isOpen);
+export const openTasks = () => store.tasks.filter((t) => isOpen(t) && !fieldOf(t.fieldId)?.readOnly);
 export const openCountIn = (fieldId) => store.openByField.get(fieldId) || 0;
 
 export function blockedInfo(taskOrId) {

@@ -1,7 +1,7 @@
 import './errors.js';
 import { icon, ATTRS } from './icons.js';
 import {
-  store, load, api, taskOf, emptyFilters, clearChip, SORT_ORDERS, SORT_GROUPS, fieldOwnShare,
+  store, load, api, taskOf, fieldOf, emptyFilters, clearChip, SORT_ORDERS, SORT_GROUPS, fieldOwnShare,
   DEFAULT_SORT, HORIZONS, sortLabel, dependsOnOf, dependentsOf, reminderInfo, viewByKey, stepProgress,
   auth, loadAuth, authApi, account, loadAccount, accountApi,
   keys, loadKeys, keysApi, keyProviderWarning, modelProviderWarning, agentTokens, loadAgentTokens, agentTokensApi,
@@ -190,9 +190,36 @@ function dropView() {
   if (hash && location.hash.includes('?view=')) history.replaceState(null, '', hash);
 }
 
+function writableFields() {
+  return store.fields.filter((f) => !f.readOnly);
+}
+
+// The field a task form opens in: the task's own field, the requested field,
+// the current list field, or the first field this account can edit.
+function taskFormField(route) {
+  const task = route.name === 'task' ? taskOf(route.id) : null;
+  if (task) return task.fieldId;
+  if (route.fieldId) return route.fieldId;
+  if (lastListRoute.name === 'field' && lastListRoute.id && !fieldOf(lastListRoute.id)?.readOnly) return lastListRoute.id;
+  return writableFields()[0]?.id || null;
+}
+
 function render() {
   const route = parseRoute();
   if (route.name === 'task' || route.name === 'task-new') {
+    // A task in a field shared with this account is read-only: no edit form.
+    const fieldId = taskFormField(route);
+    if (fieldId && fieldOf(fieldId)?.readOnly) {
+      location.hash = `#/field/${fieldId}`;
+      return;
+    }
+    if (route.name === 'task-new' && !fieldId) {
+      const shared = store.fields.find((f) => f.readOnly);
+      if (shared) {
+        location.hash = `#/field/${shared.id}`;
+        return;
+      }
+    }
     renderForm(route);
     return;
   }
@@ -317,7 +344,7 @@ function renderForm(route) {
     if (formCleanup) { formCleanup(); formCleanup = null; }
     startForm({
       taskId: route.name === 'task' ? route.id : null,
-      fieldId: route.fieldId || (lastListRoute.name === 'field' ? lastListRoute.id : store.fields[0]?.id),
+      fieldId: taskFormField(route),
       from: lastListRoute.name,
     });
     formKey = key;
@@ -1451,6 +1478,10 @@ document.addEventListener('click', async (ev) => {
       render();
       break;
     case 'edit-field':
+      if (fieldOf(id)?.readOnly) {
+        toast('This field is view only');
+        break;
+      }
       openFieldEditor({
         fieldId: id,
         onDone: (f) => {
@@ -1480,7 +1511,7 @@ document.addEventListener('click', async (ev) => {
       break;
     }
     case 'new-task':
-      go(`#/task/new?field=${view.fieldId || store.fields[0]?.id || ''}`);
+      go(`#/task/new?field=${view.fieldId || writableFields()[0]?.id || ''}`);
       break;
     case 'open-task':
       navigate(`#/task/${id}`);

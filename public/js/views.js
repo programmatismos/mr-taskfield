@@ -1,6 +1,6 @@
 import { icon, ATTRS, scoreBars } from './icons.js';
 import {
-  store, fieldOf, taskOf, stepsOf, dependsOnOf, dependentsOf, blockedInfo, averagesFor, summaries,
+  store, fieldOf, taskOf, stepsOf, notesOf, dependsOnOf, dependentsOf, blockedInfo, averagesFor, summaries,
   stepProgress, formatDuration, formatDate, formatLocalDate, formatDateTime, reminderInfo, sortTasks,
   filterTasks, activeFilterChips, openCountIn, openTasks, HORIZONS, sortLabel,
   priorityScore, priorityFormula, fieldOwnShare, VIEWS, viewByKey,
@@ -74,10 +74,11 @@ export function sidebarHtml({ kind, fieldId }) {
       <button class="nav-main" data-nav-field="${f.id}"${active ? ' aria-current="page"' : ''}>
         <span class="swatch" style="background:${esc(f.color || '#9aa3b2')}"></span>
         ${fieldEmoji(f)}<span class="nav-name">${esc(f.name)}</span>
+        ${f.readOnly ? '<span class="tag" title="View only">view</span>' : ''}
         ${ownMixMark(f, true)}
         <span class="nav-count">${openCountIn(f.id)}</span>
       </button>
-      <button class="nav-add" data-add-task-field="${f.id}" aria-label="New task in ${esc(f.name)}" title="New task in ${esc(f.name)}">${icon('plus', 13)}</button>
+      ${f.readOnly ? '' : `<button class="nav-add" data-add-task-field="${f.id}" aria-label="New task in ${esc(f.name)}" title="New task in ${esc(f.name)}">${icon('plus', 13)}</button>`}
     </div>`;
   }).join('');
 
@@ -315,7 +316,7 @@ function emptyState(view) {
   }
   const anyInScope = view.kind === 'field'
     ? store.tasks.some((t) => t.fieldId === view.fieldId)
-    : store.tasks.length > 0;
+    : store.tasks.some((t) => !fieldOf(t.fieldId)?.readOnly);
   if (!anyInScope) {
     return `<div class="empty-state">
       <h3>Nothing here yet</h3>
@@ -350,9 +351,77 @@ export function selectionBarHtml(view) {
   </div>`;
 }
 
+function sharedTaskCardHtml(task) {
+  const done = !!task.completedAt;
+  const steps = stepsOf(task.id);
+  const notes = notesOf(task.id);
+  const prio = priorityScore(task);
+  const due = task.dueAt ? formatDate(task.dueAt) : '';
+  const every = Number(task.repeatInterval) || 1;
+  const unit = { daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' }[task.repeatFrequency] || task.repeatFrequency;
+  const repeat = task.repeatFrequency && task.repeatFrequency !== 'none'
+    ? `Repeats every ${every === 1 ? unit : `${every} ${unit}s`}` : '';
+  return `
+  <article class="readonly-task${done ? ' done' : ''}" data-shared-task="${task.id}" style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;margin-bottom:10px">
+    <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start">
+      <h3 style="margin:0;font-size:15.5px;line-height:1.35;overflow-wrap:anywhere;${done ? 'text-decoration:line-through;text-decoration-color:var(--muted)' : ''}">${esc(task.title)}</h3>
+      <span class="tag">${done ? 'Done' : 'Open'}</span>
+    </div>
+    ${task.description ? `<p class="small" style="margin:8px 0 0;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere">${esc(task.description)}</p>` : ''}
+    ${(due || repeat || done || prio !== null) ? `<div class="row-meta" style="margin-top:8px;gap:6px 14px">
+      ${prio === null ? '' : `<span>Priority ${prio}</span>`}
+      ${due ? `<span>Due ${esc(due)}</span>` : ''}
+      ${repeat ? `<span>${esc(repeat)}</span>` : ''}
+      ${done ? `<span>Done ${esc(formatDate(task.completedAt))}</span>` : ''}
+    </div>` : ''}
+    ${steps.length ? `<ul class="small" style="list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:5px">
+      ${steps.map((s) => `<li style="display:flex;gap:8px;${s.done ? 'color:var(--muted);text-decoration:line-through' : ''}"><span aria-hidden="true">${s.done ? '\u2713' : '\u25cb'}</span><span>${esc(s.title)}</span>${s.estimatedMinutes ? `<span class="muted" style="margin-left:auto">${esc(s.estimatedMinutes)} min</span>` : ''}</li>`).join('')}
+    </ul>` : ''}
+    ${notes.length ? `<div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+      <span class="small muted">Notes</span>
+      ${notes.map((n) => `<p class="small" style="margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">${esc(n.body)}</p>`).join('')}
+    </div>` : ''}
+  </article>`;
+}
+
+function sharedFieldPageHtml(view, field) {
+  const tasks = store.tasks.filter((t) => t.fieldId === field.id);
+  const open = tasks.filter((t) => !t.completedAt).sort((a, b) => {
+    const ad = a.dueAt ? new Date(a.dueAt).getTime() : Infinity;
+    const bd = b.dueAt ? new Date(b.dueAt).getTime() : Infinity;
+    return ad - bd;
+  });
+  const done = tasks.filter((t) => t.completedAt).sort((a, b) =>
+    new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime());
+  return `
+  <main class="main">
+    <div class="page" data-readonly-field="${field.id}">
+      <p class="crumbs"><a href="#/fields">All fields</a><span aria-hidden="true">›</span><span>${fieldEmoji(field)}${esc(field.name)}</span></p>
+      <header class="page-head">
+        <div>
+          <h1 id="page-title" tabindex="-1">${fieldEmoji(field)}${esc(field.name)} <span class="tag">View only</span></h1>
+          ${field.description ? `<p class="sub">${esc(field.description)}</p>` : ''}
+        </div>
+      </header>
+      <div class="banner" style="display:block;margin-bottom:16px">
+        <strong>View only.</strong> Shared by ${esc(field.sharedBy || 'the owner')}. You can read this field and its tasks, but you cannot change them.
+      </div>
+      <section aria-label="Open tasks">
+        <h2 style="font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 10px">Open tasks (${open.length})</h2>
+        ${open.length ? open.map(sharedTaskCardHtml).join('') : '<p class="small muted">No open tasks in this field.</p>'}
+      </section>
+      ${done.length ? `<section aria-label="Done tasks" style="margin-top:24px">
+        <h2 style="font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 10px">Done (${done.length})</h2>
+        ${done.map(sharedTaskCardHtml).join('')}
+      </section>` : ''}
+    </div>
+  </main>`;
+}
+
 export function fieldPageHtml(view) {
   const field = fieldOf(view.fieldId);
   if (!field) return `<main class="main"><div class="page"><div class="empty-state"><h3>That field is gone</h3></div></div></main>`;
+  if (field.readOnly) return sharedFieldPageHtml(view, field);
   const ownShare = fieldOwnShare(field);
   const avg = averagesFor(field.id);
   const avgCell = (label, cell, iconName, isDuration = false, metric = '') => {
@@ -446,7 +515,7 @@ function timelineGroupsHtmlForRange(view, from, to) {
   if (from > to) {
     return `<div class="empty-state"><h3>Invalid date range</h3><p>From is after To. Swap the dates or pick a new range.</p></div>`;
   }
-  const filteredAll = filterTasks(store.tasks, view.filters, view.query);
+  const filteredAll = filterTasks(store.tasks.filter((t) => !fieldOf(t.fieldId)?.readOnly), view.filters, view.query);
   const inScopeAll = filteredAll.filter((t) => t.dueAt);
   const undated = filteredAll.filter((t) => !t.dueAt && !t.completedAt);
   // Completed recurring occurrences are noise in the date view: their successor
@@ -656,7 +725,7 @@ export function bottomNavHtml() {
 export function computeRows(view) {
   const scope = view.kind === 'field'
     ? store.tasks.filter((t) => t.fieldId === view.fieldId)
-    : store.tasks;
+    : store.tasks.filter((t) => !fieldOf(t.fieldId)?.readOnly);
   const totalInScope = scope.length;
   const filtered = filterTasks(scope, view.filters, view.query);
   const sorted = sortTasks(filtered, view.sort);
@@ -702,8 +771,10 @@ export function fieldsPageHtml(view) {
           <span class="field-list-count">${open} open</span>
         </a>
         <span class="field-list-actions">
-          <button class="link-btn" data-action="edit-field" data-id="${f.id}">Edit</button>
-          <button class="link-btn danger" data-action="delete-field" data-id="${f.id}">Delete</button>
+          ${f.readOnly
+            ? `<span class="small muted">View only · shared by ${esc(f.sharedBy || 'an account')}</span>`
+            : `<button class="link-btn" data-action="edit-field" data-id="${f.id}">Edit</button>
+          <button class="link-btn danger" data-action="delete-field" data-id="${f.id}">Delete</button>`}
         </span>
       </div>`;
     }
@@ -727,12 +798,13 @@ export function fieldsPageHtml(view) {
       <span class="field-card-bar" style="background:${esc(f.color || '#9aa3b2')}"></span>
       <div class="field-card-top">
         <a class="field-card-body" href="#/field/${f.id}">
-          <span class="field-card-name">${fieldEmoji(f)}<span class="field-card-title">${esc(f.name)} ${ownMixMark(f)}</span></span>
+          <span class="field-card-name">${fieldEmoji(f)}<span class="field-card-title">${esc(f.name)} ${ownMixMark(f)} ${f.readOnly ? '<span class="tag">View only</span>' : ''}</span></span>
           <span class="field-card-desc">${esc(f.description || 'No description')}</span>
+          ${f.readOnly ? `<span class="small muted">Shared by ${esc(f.sharedBy || 'an account')}</span>` : ''}
         </a>
         <span class="field-card-tools">
-          <button class="card-icon-btn" data-action="edit-field" data-id="${f.id}" title="Edit field" aria-label="Edit ${esc(f.name)}">${icon('pencil', 14)}</button>
-          <button class="card-icon-btn danger" data-action="delete-field" data-id="${f.id}" title="Delete field" aria-label="Delete ${esc(f.name)}">${icon('trash', 14)}</button>
+          ${f.readOnly ? '' : `<button class="card-icon-btn" data-action="edit-field" data-id="${f.id}" title="Edit field" aria-label="Edit ${esc(f.name)}">${icon('pencil', 14)}</button>
+          <button class="card-icon-btn danger" data-action="delete-field" data-id="${f.id}" title="Delete field" aria-label="Delete ${esc(f.name)}">${icon('trash', 14)}</button>`}
         </span>
       </div>
       <div class="field-card-foot">

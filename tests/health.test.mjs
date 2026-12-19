@@ -164,3 +164,81 @@ test('/health returns 503 with the down status when the database check fails', a
   }
   assert.match(output, /\[health\] Database check failed/);
 });
+
+test('/health is reachable on the PUBLIC_PORT public edge and other app paths stay hidden', async (t) => {
+  const port = await freePort();
+  let publicPort = await freePort();
+  while (publicPort === port) publicPort = await freePort();
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mtf-health-edge-'));
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      PUBLIC_PORT: String(publicPort),
+      DATA_DIR: dataDir,
+      LICENSE_SECRET: 'test-license-secret-xyz',
+      ADMIN_PATH: '/mtf-admin-test',
+      ADMIN_PASSWORD: 'test-admin-password-123',
+      AUTH_DEV: '1',
+      POLAR_ACCESS_TOKEN: '',
+      POLAR_PRODUCT_ID: '',
+      POLAR_WEBHOOK_SECRET: '',
+      RESEND_API_KEY: '',
+      MAIL_FROM: '',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Server did not start:\n${output}`)), 10_000);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Server exited with code ${code}:\n${output}`));
+    });
+    child.stdout.on('data', (chunk) => {
+      output += chunk;
+      if (output.includes(`on http://127.0.0.1:${port}`)
+        && output.includes(`Public edge on http://127.0.0.1:${publicPort}`)) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
+  t.after(async () => {
+    await new Promise((resolve) => {
+      const force = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 1500);
+      force.unref();
+      child.once('exit', () => {
+        clearTimeout(force);
+        resolve();
+      });
+      child.kill('SIGTERM');
+    });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const edge = `http://127.0.0.1:${publicPort}`;
+  const health = await fetch(`${edge}/health`);
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.get('cache-control'), 'no-store');
+  const body = await health.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.status, 'up');
+  assert.equal(body.database, 'ok');
+
+  const wrongMethod = await fetch(`${edge}/health`, { method: 'POST' });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get('allow'), 'GET');
+
+  const appPath = await fetch(`${edge}/api/state`);
+  assert.equal(appPath.status, 404);
+  const page = await fetch(`${edge}/`);
+  assert.equal(page.status, 404);
+  const adminPath = await fetch(`${edge}/mtf-admin-test/api/session`);
+  assert.equal(adminPath.status, 200);
+});

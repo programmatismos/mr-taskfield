@@ -75,9 +75,12 @@ function draftFromTask(task) {
   };
 }
 
+const writableFields = () => store.fields.filter((f) => !f.readOnly);
+
 export function startForm({ taskId, fieldId, from }) {
   const task = taskId ? taskOf(taskId) : null;
-  form.draft = task ? draftFromTask(task) : blankDraft(fieldId || store.fields[0]?.id || null);
+  const ownFieldId = fieldId && !fieldOf(fieldId)?.readOnly ? fieldId : writableFields()[0]?.id || null;
+  form.draft = task ? draftFromTask(task) : blankDraft(ownFieldId);
   form.ctx = { taskId: taskId || null, from: from || 'field', returnFieldId: task ? task.fieldId : fieldId };
   form.baseline = JSON.stringify(form.draft);
   form.dirty = false;
@@ -397,7 +400,7 @@ export function taskFormHtml(nav) {
               <div class="field-row">
                 <label for="field-select">Field</label>
                 <select id="field-select" data-input="fieldId">
-                  ${store.fields.map((f) => `<option value="${f.id}" ${f.id === d.fieldId ? 'selected' : ''}>${f.emoji ? `${f.emoji} ` : ''}${esc(f.name)}</option>`).join('')}
+                  ${writableFields().map((f) => `<option value="${f.id}" ${f.id === d.fieldId ? 'selected' : ''}>${f.emoji ? `${f.emoji} ` : ''}${esc(f.name)}</option>`).join('')}
                 </select>
               </div>
               <div class="field-row">
@@ -462,7 +465,7 @@ export function bindForm(root, { rerender, nav }) {
           <div class="field-row">
             <label for="field-select">Field</label>
             <select id="field-select" data-input="fieldId">
-              ${store.fields.map((f) => `<option value="${f.id}" ${f.id === d.fieldId ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}
+              ${writableFields().map((f) => `<option value="${f.id}" ${f.id === d.fieldId ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}
             </select>
           </div>
           <div class="field-row">

@@ -9,7 +9,7 @@
  * the same account starts at 0, never at its predecessor's position.
  */
 import {
-  store, auth, applyChanges, remapId, taskOf, fieldOf, stepsOf, dependsOnOf, notesOf, load,
+  store, auth, applyChanges, applyShared, remapId, taskOf, fieldOf, stepsOf, dependsOnOf, notesOf, load,
 } from './store.js';
 
 export const sync = {
@@ -612,6 +612,8 @@ async function runSync(userId) {
       if ((payload.fields?.length || 0) + (payload.tasks?.length || 0) > 0) {
         changed = applyChanges(payload) || changed;
       }
+      // Shared rows arrive once, on the last page of the pull.
+      if (payload.shared) changed = applyShared(payload.shared) || changed;
       cursor = payload.cursor;
 
       // Applied first, then remembered, then acknowledged on the push path.
