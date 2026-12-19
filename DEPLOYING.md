@@ -1,15 +1,15 @@
-# Deploy on a small Linux server
+# Deploying Mr. TaskField
 
-This guide shows one simple setup for a small server:
+Pick the path that fits your host:
 
-- Debian or Ubuntu Linux.
-- Node.js 22.5 or newer.
-- systemd as the service manager.
-- Caddy as the HTTPS web server in front of the app.
-- SQLite backups with a systemd timer.
+- **Small Linux server:** the steps below (sections 1 to 7) use Debian or Ubuntu,
+  Node.js 22.5 or newer, systemd, Caddy for HTTPS and a SQLite backup timer.
+- **Any Node.js host with a persistent disk:** see
+  [Deploy on a Node.js host](#deploy-on-a-nodejs-host) near the end, with short
+  notes for specific providers.
 
-The examples use `tasks.example.com` as the public domain. Replace it with your
-real domain.
+The Linux server examples use `tasks.example.com` as the public domain. Replace
+it with your real domain.
 
 ## 1. Prepare the server
 
@@ -544,6 +544,211 @@ and the static files that page needs (`/styles.css`, `/js/share.js`,
 Other app pages and private API paths still return `404` on that edge. Test the
 tunnel address from outside the server with the same `curl -i` command, and
 open one share link through the tunnel address after a deploy.
+
+## Deploy on a Node.js host
+
+Use these steps on any host that runs a long-running Node.js process and keeps
+a disk. Steps that differ per host are in [Provider notes](#provider-notes).
+
+### What the host must give you
+
+- Node.js 22.5 or newer and `npm`.
+- A process that stays up and runs `node server.js`.
+- A `PORT` to listen on, and a network interface the host's HTTPS proxy can
+  reach. Set `HOST=0.0.0.0` unless the host gives another listen address.
+- A persistent disk or volume. Set `DATA_DIR` to a folder on it. The app keeps
+  its SQLite file at `DATA_DIR/app.db` and its log files beside it. Without a
+  persistent disk, data is lost on restart or deploy.
+- One HTTPS proxy in front of the app. Set `TRUST_PROXY=1`, so the app reads the
+  real caller address and marks the session cookie `Secure`.
+- A public HTTPS address for `PUBLIC_URL`. Sign-in links use this address.
+- One app instance only. Do not scale to two processes on the same SQLite file.
+
+If the host sleeps idle apps, the first request after a sleep is slow. Files on
+disk stay.
+
+### Steps on any host
+
+1. Copy the project to the host. Leave out the local `data` folder,
+   `node_modules` and `.git`.
+2. Install the runtime packages:
+
+   ```bash
+   npm ci --omit=dev
+   ```
+
+3. Set the start command to `node server.js` (with the full path when the host
+   needs it) and set the environment variables below.
+4. Open `https://<your-address>/health`. It must answer `200` with
+   `"status":"up"`.
+5. Set the Polar webhook URL to
+   `https://<your-address>/api/payments/polar/webhook`.
+6. Back up `DATA_DIR/app.db` with `sqlite3 .backup` on a timer, and keep a copy
+   off the host.
+
+### Environment variables
+
+```bash
+# Listen and files
+HOST=0.0.0.0
+PORT=<port from the host>
+DATA_DIR=<persistent folder>/data
+PUBLIC_URL=https://<your-address>
+TRUST_PROXY=1
+
+LICENSE_SECRET=replace-with-a-long-random-secret
+KEY_ENCRYPTION_SECRET=replace-with-another-long-random-secret
+ADMIN_PATH=/replace-with-a-long-random-admin-path
+ADMIN_PASSWORD=replace-with-a-long-random-password
+
+# Leave AUTH_DEV, POLAR_SERVER and PUBLIC_PORT unset in production.
+
+# Polar
+POLAR_ACCESS_TOKEN=polar_oat_...
+POLAR_PRODUCT_ID=prod_...
+POLAR_WEBHOOK_SECRET=whsec_...
+POLAR_SUCCESS_URL=https://<your-address>/
+
+# Public Buy page at https://<your-address>/buy
+BUY_PRICE=20
+BUY_CURRENCY=USD
+BUY_SEATS=2
+BUY_TERM_DAYS=365
+CHECKOUT_URL=https://<your-address>/buy
+
+# Resend
+RESEND_API_KEY=re_...
+MAIL_FROM=Mr. TaskField <licences@example.com>
+
+# Public legal and support details
+SUPPORT_EMAIL=support@example.com
+SELLER_NAME=Your business or your full name
+SELLER_ADDRESS=Street, city, postal code, country
+REFUND_DAYS=14
+
+# Optional
+ALERT_WEBHOOK_URL=https://hooks.slack.com/services/...
+ADMIN_ACTION_LOG_LIMIT=200
+ADMIN_ACTION_RETENTION_DAYS=180
+EXPIRY_REMINDER_DAYS=7
+EXPIRY_REMINDER_POLL_MS=3600000
+```
+
+`HOST`, `PORT`, `DATA_DIR`, `PUBLIC_URL` and `TRUST_PROXY` must match the host.
+The two secrets, the admin values, Polar, Resend and the legal values follow the
+same rules as the Linux server guide above. Make long random secrets with
+`openssl rand -hex 32`, and keep them the same across deploys.
+
+Resend needs a verified sending domain for `MAIL_FROM`. Use
+`onboarding@resend.dev` only for tests. Sign-in links and licence emails to
+customers need your own domain and a verified domain in Resend.
+
+### Provider notes
+
+Each note below lists only what differs from the steps above. Add new hosts in
+the same short form.
+
+#### Alwaysdata Free (free subdomain)
+
+- **Plan:** free HTTPS address at `https://<account>.alwaysdata.net`, 1 GB
+  persistent disk, 256 MB RAM, no card. A Node site stops after 30 minutes
+  idle and starts again on the next request. No custom domain on the free plan.
+- **Node version:** set it to 22 or newer under **Environment > Node.js**.
+- **Files:** copy the project to `/home/<account>/mr-taskfield`, without
+  `data`, `node_modules` or `.git`. Over SSH run
+  `npm ci --omit=dev` in that folder.
+- **Site:** under **Web > Sites**, add a site of type **Node.js**. Command:
+  `node /home/<account>/mr-taskfield/server.js`.
+- **Settings for this host:**
+
+  ```bash
+  HOST=0.0.0.0
+  PORT=<port shown in the site configuration>
+  DATA_DIR=/home/<account>/mr-taskfield/data
+  PUBLIC_URL=https://<account>.alwaysdata.net
+  TRUST_PROXY=1
+  ```
+
+- **Webhook:** `https://<account>.alwaysdata.net/api/payments/polar/webhook`.
+- **Email:** a free subdomain cannot be a verified Resend domain, so customer
+  email needs your own domain or another host.
+- **Backup:** run `sqlite3 .backup` on `DATA_DIR/app.db` over SSH, and keep a
+  copy off the host.
+
+#### Railway Free
+
+- **Plan:** $0 a month with no card, $5 of usage credit each month (it does not
+  roll over), 1 project with up to 3 services, each up to 1 vCPU and 0.5 GB
+  RAM, one 0.5 GB volume, and one `*.up.railway.app` domain per service.
+  Services sleep after 5 to 10 minutes without outbound traffic and wake on the
+  next request. Free has no custom domain on app services. When the $5 is used
+  up, services stop until the next billing cycle; the volume keeps its data.
+  New accounts start with a 30-day trial with higher limits.
+- **Deploy:** push the project to a Git repo and deploy it as a new Railway
+  service. Railway builds the app and runs `npm start`, which is
+  `node server.js`. Do not copy files by hand.
+- **Volume:** on the project canvas, create a volume (Command Palette or right
+  click), connect it to the service, and set its mount path to `/data`. Set
+  `DATA_DIR=/data` so the SQLite file and logs stay on the volume.
+- **Domain:** in the service under **Settings > Networking > Public
+  Networking**, click **Generate Domain** to get
+  `https://<service>.up.railway.app`.
+- **Settings for this host:**
+
+  ```bash
+  HOST=0.0.0.0
+  DATA_DIR=/data
+  PUBLIC_URL=https://<service>.up.railway.app
+  TRUST_PROXY=1
+  ```
+
+  Railway sets `PORT` for you. Do not set `PORT` yourself.
+- **Webhook:**
+  `https://<service>.up.railway.app/api/payments/polar/webhook`.
+- **Email:** `up.railway.app` is not your domain, so verify your own domain in
+  Resend for customer email. The app address can stay on `up.railway.app`.
+- **Backup:** use `railway volume browse /`, or the volume backups in the
+  Railway dashboard, and keep a copy off Railway.
+
+#### Northflank Sandbox
+
+- **Plan:** free, always on with no sleeping. A valid payment method is
+  required to start, to prevent abuse. You get 2 projects, 2 services, 2 jobs,
+  1 database addon, and up to $20 a month of resources on Northflank Cloud.
+  CPU, RAM, volume storage and egress all count toward that $20. Scaling is
+  limited, and the plan is not meant for production.
+- **Deploy:** push the project to a Git repo and create a combined service
+  from it. Use the buildpack builder, since the repo has no Dockerfile. The
+  Node buildpack runs `npm start`, which is `node server.js`. If the start
+  command is not detected, set it to `node server.js` in the service runtime
+  settings.
+- **Port:** under **Configure > Networking**, add a public HTTP port (for
+  example name `http`, internal port `8080`). Northflank does not set `PORT`
+  for you, so add `PORT=8080` to the service variables. Keep the port number
+  in `PORT` and in the public port the same.
+- **Volume:** on the service's volumes page, click **Add volume**, pick a
+  name, the **Single Read/Write** access mode and a small size, then add
+  container mount path `/data`. Save. Adding the volume redeploys the service,
+  and volume size cannot be reduced later. Set `DATA_DIR=/data`. Use one
+  instance only: Single Read/Write allows one pod, which suits SQLite.
+- **Domain:** the public port gets an HTTPS address shaped like
+  `https://http--<service>--<random>.code.run` with an automatic TLS
+  certificate. Copy the exact address from the service's **Networking** page.
+  You can also add your own domain to the team and link it to the port.
+- **Settings for this host:**
+
+  ```bash
+  HOST=0.0.0.0
+  PORT=8080
+  DATA_DIR=/data
+  PUBLIC_URL=https://http--<service>--<random>.code.run
+  TRUST_PROXY=1
+  ```
+
+- **Webhook:**
+  `https://http--<service>--<random>.code.run/api/payments/polar/webhook`.
+- **Backup:** copy `DATA_DIR/app.db` out of the service with the Northflank
+  file transfer tools or an in-app backup, and keep a copy off Northflank.
 
 ## Before public customer launch
 
