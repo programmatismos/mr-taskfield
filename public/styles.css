@@ -212,14 +212,15 @@ a { color: inherit; }
 .field-emoji { line-height: 1; flex: none; }
 h1 .field-emoji, .crumbs .field-emoji,
 .field-list-name .field-emoji, .field-badge .field-emoji { margin-right: 5px; }
-.emoji-picker { display: flex; flex-wrap: wrap; gap: 4px; }
+/* Used only by the field editor's appearance picker. */
+.emoji-picker { display: flex; flex-wrap: wrap; gap: 3px; }
 .emoji-opt {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 32px; height: 32px; padding: 0; border: 1px solid var(--border);
-  border-radius: 8px; background: var(--surface); color: var(--text);
-  font-size: 17px; line-height: 1; cursor: pointer;
+  width: 29px; height: 29px; padding: 0; border: 1px solid var(--border);
+  border-radius: 7px; background: var(--surface); color: var(--text);
+  font-size: 15px; line-height: 1; cursor: pointer;
 }
-.emoji-opt[data-emoji=""] { width: auto; padding: 0 9px; font-size: 12px; color: var(--muted); }
+.emoji-opt[data-emoji=""] { width: auto; padding: 0 8px; font-size: 11.5px; color: var(--muted); }
 .emoji-opt:hover { background: var(--surface-alt); }
 .emoji-opt[aria-pressed="true"] { border-color: var(--primary); background: var(--primary-soft); }
 .field-card-desc { font-size: 12.5px; color: var(--muted); padding-left: 6px; min-height: 18px; }
@@ -556,7 +557,6 @@ textarea { resize: vertical; min-height: 68px; }
 .field-editor-dialog .dialog-head, .field-editor-dialog .dialog-foot { flex: none; }
 /* Keep the head and foot in view; only the form scrolls when the screen is short. */
 .field-editor-dialog .dialog-body { gap: 12px; overflow-y: auto; min-height: 0; }
-.field-editor-dialog #field-editor-body { display: flex; flex-direction: column; gap: 12px; }
 .field-editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 18px; align-items: start; }
 .field-editor-col { display: flex; flex-direction: column; gap: 11px; min-width: 0; }
 .field-editor-dialog .field-row { gap: 4px; }
@@ -586,9 +586,6 @@ textarea { resize: vertical; min-height: 68px; }
 .appearance-chevron { color: var(--muted); display: inline-flex; transition: transform 0.15s; }
 .appearance-picker[open] .appearance-chevron { transform: rotate(180deg); }
 .appearance-body { padding: 8px 9px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 9px; }
-.appearance-body .emoji-picker { gap: 3px; }
-.appearance-body .emoji-opt { width: 29px; height: 29px; font-size: 15px; border-radius: 7px; }
-.appearance-body .emoji-opt[data-emoji=""] { padding: 0 8px; font-size: 11.5px; }
 .appearance-colour { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .colour-opt { width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 2px solid transparent; border-radius: 7px; background: none; cursor: pointer; }
 .colour-opt:hover { background: var(--surface-alt); }

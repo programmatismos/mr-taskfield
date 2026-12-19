@@ -152,6 +152,42 @@ test('Field editor footer stays below the form on a short screen', async ({ brow
   }
 });
 
+test('Deleting a field from the editor does not save changes first', async ({ browser }) => {
+  const server = await startServer();
+  try {
+    const res = await fetch(`${server.base}/api/fields`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Field to delete', description: 'Old text' }),
+    });
+    const state = await res.json();
+    const field = state.fields.find((f) => f.name === 'Field to delete');
+
+    const page = await browser.newPage();
+    const writes = [];
+    page.on('request', (req) => {
+      if (req.method() !== 'GET' && req.url().includes(`/api/fields/${field.id}`)) {
+        writes.push(`${req.method()} ${new URL(req.url()).pathname}`);
+      }
+    });
+    await page.goto(`${server.base}/#/field/${field.id}`);
+    await page.getByRole('button', { name: 'Edit field' }).click();
+    await page.locator('[data-field-name]').fill('Renamed before delete');
+    await page.locator('[data-field-delete]').click();
+    await expect(page.locator('.field-editor-dialog .dialog-head h2')).toHaveText('Delete field');
+    await page.locator('[data-field-save]').click();
+    await expect(page.locator('.field-editor-dialog')).toHaveCount(0);
+
+    // Only the delete call goes out; the edited name is never saved.
+    expect(writes).toEqual([`DELETE /api/fields/${field.id}`]);
+    const saved = await (await fetch(`${server.base}/api/state`)).json();
+    expect(saved.fields.some((f) => f.id === field.id)).toBe(false);
+    await page.close();
+  } finally {
+    await server.stop();
+  }
+});
+
 test('Edit field creates a read-only public link, and Turn off closes it', async ({ browser }) => {
   const server = await startServer();
   try {

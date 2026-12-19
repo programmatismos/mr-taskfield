@@ -1,4 +1,4 @@
-import { icon, ATTRS } from './icons.js';
+import { icon } from './icons.js';
 import {
   store, fieldOf, taskOf, api, averagesFor, dependsOnOf, dependentsOf, blockedInfo,
   stepsOf, openCountIn, formatDuration, load, priorityWeights, auth,
@@ -58,7 +58,6 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
     emoji: existing?.emoji || null,
     priorityUrgency: existing?.priorityUrgency ?? null,
   };
-  let mode = 'form';
   // The read-only public link for this field; null means private.
   let shareToken = existing?.shareToken || null;
   // Accounts allowed to view this field (signed-in owners only).
@@ -67,6 +66,8 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
   // Read before the save replaces the store's field object.
   const mixBefore = existing?.priorityUrgency ?? null;
 
+  // Set when the editor is switched to delete mode, so Save does not also update.
+  let deleting = false;
   const avg = existing ? averagesFor(existing.id) : null;
   const count = existing ? openCountIn(existing.id) : 0;
 
@@ -143,7 +144,7 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
           <label for="field-desc">Description</label>
           <textarea id="field-desc" data-field-desc placeholder="Optional">${esc(draft.description)}</textarea>
         </div>
-        <div class="field-row" data-field-priority>
+        <div class="field-row">
           <label>Priority mix</label>
           <label class="priority-inherit small">
             <input type="checkbox" data-field-inherit ${own ? '' : 'checked'}>
@@ -179,10 +180,8 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
               </div>
               <div class="appearance-colour">
                 <span class="small muted">Colour</span>
-                <div class="inline" data-color-row>
-                  ${COLORS.map((c, i) => `<button type="button" class="colour-opt" data-color="${c}" aria-pressed="${draft.color === c}" aria-label="${COLOR_NAMES[i]} colour" title="${COLOR_NAMES[i]}">
-                    <span class="swatch" style="background:${c}"></span></button>`).join('')}
-                </div>
+                ${COLORS.map((c, i) => `<button type="button" class="colour-opt" data-color="${c}" aria-pressed="${draft.color === c}" aria-label="${COLOR_NAMES[i]} colour" title="${COLOR_NAMES[i]}">
+                  <span class="swatch" style="background:${c}"></span></button>`).join('')}
               </div>
             </div>
           </details>
@@ -205,7 +204,7 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
     title: existing ? 'Edit field' : 'New field',
     sub: existing ? 'Details, appearance, sharing and priority.' : 'A field is a place for tasks.',
     className: 'field-editor-dialog',
-    body: `<div id="field-editor-body">${formBody()}</div>`,
+    body: formBody(),
     footer: `
       ${existing ? `<button class="btn btn-danger btn-sm" data-field-delete>${icon('trash', 13)} Delete field</button>` : ''}
       <span class="grow"></span>
@@ -213,7 +212,7 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
       <button class="btn btn-primary" data-field-save ${draft.name.trim() ? '' : 'disabled'}>${existing ? 'Save changes' : 'Create field'}</button>`,
     onMount(el, close) {
       const save = el.querySelector('[data-field-save]');
-      const body = el.querySelector('#field-editor-body');
+      const body = el.querySelector('.dialog-body');
 
       // The body can be rebuilt, so every handler listens on the body itself and
       // reads the control it needs from the fresh markup.
@@ -229,15 +228,12 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
           btn.setAttribute('aria-pressed', String((btn.dataset.emoji || null) === draft.emoji));
         });
         const preview = root.querySelector('[data-appearance-emoji]');
-        if (preview) {
-          preview.textContent = draft.emoji || 'No emoji';
-          preview.classList.toggle('empty', !draft.emoji);
-        }
+        preview.textContent = draft.emoji || 'No emoji';
+        preview.classList.toggle('empty', !draft.emoji);
         root.querySelectorAll('[data-color]').forEach((btn) => {
           btn.setAttribute('aria-pressed', String(btn.dataset.color === draft.color));
         });
-        const swatch = root.querySelector('[data-appearance-swatch]');
-        if (swatch) swatch.style.background = draft.color || COLORS[0];
+        root.querySelector('[data-appearance-swatch]').style.background = draft.color || COLORS[0];
       };
 
       const syncSave = () => { save.disabled = !draft.name.trim(); };
@@ -345,7 +341,7 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
       });
 
       save.addEventListener('click', async () => {
-        if (!draft.name.trim()) return;
+        if (deleting || !draft.name.trim()) return;
         try {
           if (existing) await api.updateField(existing.id, draft);
           else {
@@ -381,17 +377,15 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
       const del = el.querySelector('[data-field-delete]');
       if (del) {
         del.addEventListener('click', () => {
-          mode = 'delete';
+          deleting = true;
           dialog.el.querySelector('.dialog-head h2').textContent = 'Delete field';
-          el.querySelector('#field-editor-body').innerHTML = deleteBody;
+          body.innerHTML = deleteBody;
           save.textContent = 'Delete field';
           save.classList.remove('btn-primary');
           save.classList.add('btn-danger');
           save.disabled = false;
           del.remove();
-          save.dataset.confirmDelete = 'true';
           save.addEventListener('click', async () => {
-            if (!save.dataset.confirmDelete) return;
             try {
               const depsByTask = store.tasks
                 .filter((t) => t.fieldId === existing.id)
