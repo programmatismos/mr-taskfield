@@ -1,5 +1,6 @@
 import { db } from './db.js';
 import { keyForLicence, hasAdminLicences, sendResendEmail } from './licence-helpers.js';
+import { warnAndAlert } from './alerts.js';
 
 const envInt = (name, fallback, min = 1) => {
   const raw = process.env[name];
@@ -98,7 +99,7 @@ async function checkExpiryReminders(emailConfig, { days = expiryReminderDays(), 
       console.log(`[email] Licence expiry reminder sent for ${licence.id}`);
     } catch (err) {
       failed += 1;
-      console.warn(`[email] Licence expiry reminder failed for ${licence.id}: ${err.message}`);
+      warnAndAlert(`[email] Licence expiry reminder failed for ${licence.id}: ${err.message}`);
     }
   }
   return { sent, failed };
@@ -109,7 +110,7 @@ export function startExpiryReminders(emailConfig) {
   if (!emailConfig?.apiKey || !emailConfig?.from) return null;
   const tick = () => {
     runExpiryReminders(emailConfig).catch((err) => {
-      console.warn(`[email] Licence expiry check failed: ${err.message}`);
+      warnAndAlert(`[email] Licence expiry check failed: ${err.message}`);
     });
   };
   const timer = setInterval(tick, reminderPollMs());

@@ -74,6 +74,21 @@ async function startResend(t, { status = 200 } = {}) {
   return { port, sent };
 }
 
+async function startAlertWebhook(t) {
+  const sent = [];
+  const { port } = await startMock(t, async ({ req, res, body }) => {
+    if (req.method === 'POST' && req.url === '/alert') {
+      sent.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{"detail":"not found"}');
+  });
+  return { url: `http://127.0.0.1:${port}/alert`, sent };
+}
+
 async function startServer(t, env = {}) {
   const port = await freePort();
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mtf-buy-server-'));
@@ -101,6 +116,7 @@ async function startServer(t, env = {}) {
       BUY_CURRENCY: '',
       BUY_SEATS: '',
       BUY_TERM_DAYS: '',
+      ALERT_WEBHOOK_URL: '',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -329,6 +345,7 @@ test('the public Buy page starts a Polar sandbox checkout and the paid order del
 test('the public Buy page limits checkout starts per address and logs the limit', async (t) => {
   const polar = await startPolar(t);
   const resend = await startResend(t);
+  const alerts = await startAlertWebhook(t);
   const server = await startServer(t, {
     POLAR_ACCESS_TOKEN: 'polar_test_token',
     POLAR_PRODUCT_ID: PRODUCT_ID,
@@ -338,6 +355,7 @@ test('the public Buy page limits checkout starts per address and logs the limit'
     RESEND_API_KEY: 're_test_key',
     MAIL_FROM: FROM,
     RESEND_API_BASE: `http://127.0.0.1:${resend.port}`,
+    ALERT_WEBHOOK_URL: alerts.url,
   });
   const checkout = (n) => fetch(`${server.base}/api/buy/checkout`, {
     method: 'POST',
@@ -354,6 +372,7 @@ test('the public Buy page limits checkout starts per address and logs the limit'
   assert.ok(Number(limited.headers.get('retry-after')) > 0, 'retry-after tells the caller when to try again');
   assert.equal(polar.requests.length, 20, 'a limited request must not call Polar');
   await waitFor(() => /\[buy\] Checkout limit reached for .*; try again in \d+s/.test(server.output()));
+  await waitFor(() => alerts.sent.some((a) => /^\[buy\] Checkout limit reached for .*; try again in \d+s$/.test(a.text)));
 });
 
 test('failed checkout and licence email calls are written to the log', async (t) => {
@@ -362,6 +381,7 @@ test('failed checkout and licence email calls are written to the log', async (t)
     res.end(JSON.stringify({ detail: 'Polar is having a bad day' }));
   });
   const resend = await startResend(t, { status: 500 });
+  const alerts = await startAlertWebhook(t);
   const server = await startServer(t, {
     POLAR_ACCESS_TOKEN: 'polar_test_token',
     POLAR_PRODUCT_ID: PRODUCT_ID,
@@ -371,6 +391,7 @@ test('failed checkout and licence email calls are written to the log', async (t)
     RESEND_API_KEY: 're_test_key',
     MAIL_FROM: FROM,
     RESEND_API_BASE: `http://127.0.0.1:${resend.port}`,
+    ALERT_WEBHOOK_URL: alerts.url,
   });
 
   // A failed public checkout answers 502 and leaves a log line.
@@ -383,6 +404,7 @@ test('failed checkout and licence email calls are written to the log', async (t)
   assert.equal(failed.status, 502, JSON.stringify(failedBody));
   assert.match(failedBody.error, /Polar did not create the checkout/);
   await waitFor(() => /\[payments\] Polar checkout failed for order ord-[^:]+: 500 Polar is having a bad day/.test(server.output()));
+  await waitFor(() => alerts.sent.some((a) => /^\[payments\] Polar checkout failed for order ord-[^:]+: 500 Polar is having a bad day/.test(a.text)));
 
   // A paid order whose licence email fails logs the failure, once per send.
   const admin = await adminLogin(server.adminBase);
@@ -396,6 +418,92 @@ test('failed checkout and licence email calls are written to the log', async (t)
   const manualBody = await manual.json();
   assert.equal(manual.status, 502, JSON.stringify(manualBody));
   await waitFor(() => new RegExp(`\\[email\\] Licence email failed for order ${orderId} \\(manual resend\\): Resend did not send the email \\(500\\)`).test(server.output()));
+  await waitFor(() => alerts.sent.some((a) => new RegExp(`^\\[email\\] Licence email failed for order ${orderId} \\(manual resend\\): Resend did not send the email \\(500\\)`).test(a.text)));
+});
+
+test('a failed Polar webhook logs and alerts the operator', async (t) => {
+  const alerts = await startAlertWebhook(t);
+  const port = await freePort();
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mtf-alert-webhook-'));
+  const wrapper = `
+    const { closeDb } = await import('./db.js');
+    await import('./server.js');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    closeDb();
+    console.log('DB_CLOSED');
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', wrapper], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      DATA_DIR: dataDir,
+      LICENSE_SECRET: 'test-license-secret-xyz',
+      ADMIN_PATH,
+      ADMIN_PASSWORD,
+      AUTH_DEV: '1',
+      POLAR_ACCESS_TOKEN: 'polar_test_token',
+      POLAR_PRODUCT_ID: PRODUCT_ID,
+      POLAR_WEBHOOK_SECRET: WEBHOOK_SECRET,
+      POLAR_API_BASE: '',
+      RESEND_API_KEY: '',
+      MAIL_FROM: '',
+      RESEND_API_BASE: '',
+      ALERT_WEBHOOK_URL: alerts.url,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Server did not start:\n${output}`)), 10_000);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Server exited with code ${code}:\n${output}`));
+    });
+    child.stdout.on('data', (chunk) => {
+      output += chunk;
+      if (output.includes(`on http://127.0.0.1:${port}`) && output.includes('DB_CLOSED')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
+  t.after(async () => {
+    await new Promise((resolve) => {
+      const force = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 1500);
+      force.unref();
+      child.once('exit', () => {
+        clearTimeout(force);
+        resolve();
+      });
+      child.kill('SIGTERM');
+    });
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const raw = JSON.stringify({ type: 'order.paid', data: { id: 'polar-ord-alert', product_id: PRODUCT_ID, metadata: {} } });
+  const id = 'evt-alert-webhook-1';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const key = Buffer.from(WEBHOOK_SECRET.slice(6), 'base64');
+  const signature = createHmac('sha256', key).update(`${id}.${timestamp}.${raw}`).digest('base64');
+  const res = await fetch(`http://127.0.0.1:${port}/api/payments/polar/webhook`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'webhook-id': id,
+      'webhook-timestamp': String(timestamp),
+      'webhook-signature': `v1,${signature}`,
+    },
+    body: raw,
+  });
+  assert.equal(res.status, 500);
+  await waitFor(() => /\[payments\] Polar webhook failed:/.test(output));
+  await waitFor(() => alerts.sent.some((a) => /^\[payments\] Polar webhook failed: /.test(a.text)));
 });
 
 test('the public Buy page is off when Polar or email is not set', async (t) => {

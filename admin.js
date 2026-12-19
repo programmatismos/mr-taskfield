@@ -26,6 +26,7 @@ import { keyForLicence, sendResendEmail } from './licence-helpers.js';
 import { cancelLicenceRecoverySends } from './licence-email.js';
 import { expiryReminderDays } from './licence-reminders.js';
 import { enforceSeats } from './auth.js';
+import { alert, warnAndAlert } from './alerts.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_DIR = path.join(ROOT, 'admin');
@@ -617,7 +618,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
     const recent = (buyHits.get(key) || []).filter((t) => nowMs - t < BUY_WINDOW_MS);
     if (recent.length >= BUY_MAX_PER_IP) {
       const wait = Math.max(1, Math.ceil((recent[0] + BUY_WINDOW_MS - nowMs) / 1000));
-      console.warn(`[buy] Checkout limit reached for ${key}; try again in ${wait}s`);
+      warnAndAlert(`[buy] Checkout limit reached for ${key}; try again in ${wait}s`);
       const err = new HttpError(429, 'Too many checkout requests. Try again later.');
       err.retryAfter = wait;
       throw err;
@@ -703,7 +704,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
         signal: AbortSignal.timeout(20_000),
       });
     } catch (err) {
-      console.warn(`[payments] Polar checkout failed for order ${id}: could not reach Polar (${err.message})`);
+      warnAndAlert(`[payments] Polar checkout failed for order ${id}: could not reach Polar (${err.message})`);
       throw new HttpError(502, `Could not reach Polar: ${err.message}`);
     }
     let data = {};
@@ -712,7 +713,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       const detail = typeof data?.detail === 'string'
         ? data.detail
         : (data?.error_description || data?.error || data?.detail?.[0]?.msg || '');
-      console.warn(`[payments] Polar checkout failed for order ${id}: ${response.status}${detail ? ` ${detail}` : ''}`);
+      warnAndAlert(`[payments] Polar checkout failed for order ${id}: ${response.status}${detail ? ` ${detail}` : ''}`);
       throw new HttpError(502, `Polar did not create the checkout (${response.status})${detail ? `: ${detail}` : ''}`);
     }
     const stamp = now();
@@ -783,7 +784,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       }
       const created = orderFromProvider(data);
       if (!created) {
-        console.warn(`[payments] Polar order ${data?.id ?? '?'} has no valid customer email; no licence was issued`);
+        warnAndAlert(`[payments] Polar order ${data?.id ?? '?'} has no valid customer email; no licence was issued`);
       }
       return created;
     }
@@ -988,6 +989,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
         return true;
       }
       console.error('[payments] Polar webhook failed:', err);
+      alert(`[payments] Polar webhook failed: ${err.message}`);
       if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('Webhook failed');
       else res.end();
       return true;
@@ -1087,7 +1089,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
         idempotencyKey: claimKey,
       });
     } catch (err) {
-      console.warn(`[email] Licence email failed for order ${orderId}${manual ? ' (manual resend)' : ''}: ${err.message}`);
+      warnAndAlert(`[email] Licence email failed for order ${orderId}${manual ? ' (manual resend)' : ''}: ${err.message}`);
       // A network error may have reached Resend, so keep the claim key for the retry.
       // Resend answering with an error means no email went out; the next try gets a new key.
       releaseLicenceEmail(orderId, err.message, { keepKey: !err.reached });
