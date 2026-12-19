@@ -9,7 +9,8 @@
  * ask for, and a task id it invented is dropped.
  *
  * Nothing here touches the task tables. A draft is returned to the client, and the
- * person approves each part before anything changes.
+ * person approves each part before anything changes. Ask AI can also propose task
+ * edits (with steps) and new tasks; the client saves only the parts the person ticks.
  */
 import { HttpError } from './db.js';
 import { primaryKeyFor } from './keys.js';
@@ -25,7 +26,7 @@ const SHAPES = {
   note: '{"note": string}',
   reminder: '{"dueAt": "YYYY-MM-DDTHH:MM" or null, "reminderMode": "off" | "due_time" | "before_1h" | "before_1d"}',
   dependencies: '{"dependsOn": [ids from the list], "reason": one short sentence}',
-  next: '{"answer": one to three sentences, "picks": [{"id": an id from the list, "why": one short sentence}], "edits": [{"id": an id from the list, "why": one short sentence, and any of "urgency": 1-10, "value": 1-10, "interest": 1-10, "influence": 1-10, "dueAt": "YYYY-MM-DDTHH:MM"}]}',
+  next: '{"answer": one to three sentences, "picks": [{"id": an id from the list, "why": one short sentence}], "edits": [{"id": an id from the list, "why": one short sentence, and any of "title": string, "description": string, "urgency": 1-10, "value": 1-10, "interest": 1-10, "influence": 1-10, "goalHorizon": "short_term" | "ongoing" | "long_term", "duration": whole minutes, "dueAt": "YYYY-MM-DDTHH:MM", "steps": [{"title": string, "estimatedMinutes": whole minutes, "done": true | false}], "dependsOn": [ids from the task list]}], "creates": [{"fieldId": an id from the fields list, "title": string, "description": string, "urgency": 1-10, "value": 1-10, "interest": 1-10, "influence": 1-10, "goalHorizon": "short_term" | "ongoing" | "long_term", "duration": whole minutes, "steps": [{"title": string, "estimatedMinutes": whole minutes}], "dueAt": "YYYY-MM-DDTHH:MM"}]}',
 };
 
 const ASKS = {
@@ -34,7 +35,7 @@ const ASKS = {
   note: 'Draft one short note to add to this task.',
   reminder: 'Pick a due moment and a reminder mode for this task.',
   dependencies: 'Name the tasks from the list that this task must wait for.',
-  next: 'Answer the request from this list of open tasks. If it asks what to work on next, say that, best first, and why each pick fits.',
+  next: 'Answer the request from this list of open tasks and the fields list. You can answer, pick tasks, edit tasks and create tasks when the request asks for it.',
 };
 
 /* ---------- input ---------- */
@@ -63,8 +64,11 @@ function systemFor(kind) {
       'Use the dependency links: a task that waits for an open task cannot start yet, and a task that many open tasks wait on is a bottleneck. Fields connect when a task in one field waits for a task in a different field. Name tasks and fields in words, never ids.',
       'answer names the one to start and the reason; picks holds at most five tasks, best first.',
       'Write task titles in the answer and in every why, never the ids.',
-      'When a score or a due date is wrong and that changes the answer, put the change in edits: the id, a short why, and only the keys that change. An empty list is a fair answer.',
-      'Suggest an edit only when it makes the task rank better for the request: never set scores low or to 1 to push a task down, and a new due date must be in the future.',
+      'Put a change to an existing task in edits: the id, a short why, and only the keys that change. An empty list is a fair answer.',
+      'An edit can change the title, description, scores, goalHorizon, duration, dueAt, dependsOn or steps. steps is the full new step list for that task: give each step its title, optional estimatedMinutes, and done only when the completion changes; leave done out to keep a step as it is.',
+      'Suggest an edit only when it makes the task better for the request: never set scores low or to 1 to push a task down, and a new due date must be in the future.',
+      'Put a new task in creates only when the request asks to add one. Use a fieldId from the fields list. New tasks start open: mark their steps with titles and optional minutes, not done.',
+      'A request that only asks a question gets no edits and no creates.',
       `dueAt is local wall-clock time with no time zone. Today is ${new Date().toISOString().slice(0, 16)}.`,
     );
   } else {
@@ -79,7 +83,7 @@ function systemFor(kind) {
   return lines.join(' ');
 }
 
-function userFor(kind, prompt, context, data) {
+function userFor(kind, prompt, context, data, fields = []) {
   const bits = [];
   if (context.field) bits.push(`Field: ${context.field}`);
   if (context.title) bits.push(`Current title: ${context.title}`);
@@ -93,6 +97,10 @@ function userFor(kind, prompt, context, data) {
   if (kind === 'next') {
     const byId = new Map(data.map((t) => [t.id, t.title]));
     const titleOf = (x) => byId.get(x) || '';
+    if (fields.length) {
+      bits.push('Fields:');
+      for (const field of fields) bits.push(`- ${field.id}: ${field.name}`);
+    }
     bits.push('Open tasks:');
     for (const task of data) {
       const detail = [
@@ -105,7 +113,8 @@ function userFor(kind, prompt, context, data) {
           task.blocked ? 'blocked by an open task' : '',
           task.dependsOn?.length ? `waits for ${task.dependsOn.map((x) => titleOf(x)).filter(Boolean).join(', ')}` : '',
           task.waitingCount ? `${task.waitingCount} task${task.waitingCount === 1 ? '' : 's'} wait on this` : '',
-          task.steps ? `steps ${task.steps}` : '',
+          task.steps?.length ? `steps: ${task.steps.map((s) => `${s.done ? '[done] ' : '[open] '}${s.title}`).join('; ')}` : '',
+          task.description ? `description: ${task.description}` : '',
         ].filter(Boolean))
         .join('; ');
       bits.push(`- ${task.id}: ${task.title} (${task.field})${detail ? ` — ${detail}` : ''}`);
@@ -267,9 +276,24 @@ function readScope(value) {
       dependsOn,
       waitingOn,
       waitingCount: waitingOn.length,
-      steps: text(item?.steps, 20),
+      steps: list(item?.steps, 20).map((s) => ({ title: text(s?.title, 200), done: s?.done === true })).filter((s) => s.title),
+      description: text(item?.description, 400),
     };
   });
+}
+
+/** Fields the person can add a new task to; the client sends the ones it shows. */
+function readFields(value) {
+  const out = [];
+  const seen = new Set();
+  for (const item of list(value, 60)) {
+    const id = text(item?.id, 80);
+    const name = text(item?.name, 100);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name });
+  }
+  return out;
 }
 
 function draftTask(raw) {
@@ -323,7 +347,24 @@ function cleanDependencies(raw, allowed) {
   return { dependsOn, reason: text(raw.reason, 300) };
 }
 
-function cleanNext(raw, allowed) {
+/** A step list from the model: titles are required, minutes and done are optional. */
+function cleanSteps(value) {
+  const steps = [];
+  for (const item of list(value, 12)) {
+    const title = text(typeof item === 'string' ? item : item?.title, 200);
+    if (!title) continue;
+    const step = { title };
+    if (item && typeof item === 'object') {
+      const estimatedMinutes = minutes(item.estimatedMinutes);
+      if (estimatedMinutes) step.estimatedMinutes = estimatedMinutes;
+      if (typeof item.done === 'boolean') step.done = item.done;
+    }
+    steps.push(step);
+  }
+  return steps;
+}
+
+function cleanNext(raw, allowed, allowedFields = new Set()) {
   const answer = text(raw.answer, 1200);
   const picks = [];
   if (Array.isArray(raw.picks)) {
@@ -340,19 +381,63 @@ function cleanNext(raw, allowed) {
       const id = String(item?.id ?? '').trim();
       if (!allowed.has(id) || edits.some((edit) => edit.id === id)) continue;
       const change = {};
+      const title = text(item?.title, 200);
+      if (title) change.title = title;
+      const description = text(item?.description, 4000);
+      if (description) change.description = description;
       for (const key of ['urgency', 'value', 'interest', 'influence']) {
         const value = score(item?.[key]);
         if (value) change[key] = value;
       }
+      const goalHorizon = horizon(item?.goalHorizon);
+      if (goalHorizon) change.goalHorizon = goalHorizon;
+      const duration = minutes(item?.duration);
+      if (duration) change.duration = duration;
       const dueAt = moment(item?.dueAt);
       if (dueAt) change.dueAt = dueAt;
+      if (Array.isArray(item?.steps)) {
+        const steps = cleanSteps(item.steps);
+        if (steps.length) change.steps = steps;
+      }
+      if (Array.isArray(item?.dependsOn)) {
+        change.dependsOn = [...new Set(item.dependsOn.map((x) => String(x ?? '').trim()))]
+          .filter((x) => allowed.has(x) && x !== id).slice(0, 8);
+      }
       if (!Object.keys(change).length) continue;
       edits.push({ id, why: text(item?.why, 300), ...change });
     }
   }
   const limitedEdits = edits.slice(0, 5);
-  if (!answer && !limited.length && !limitedEdits.length) throw badAnswer();
-  return { answer, picks: limited, edits: limitedEdits };
+  const creates = [];
+  if (Array.isArray(raw.creates)) {
+    for (const item of raw.creates) {
+      const fieldId = String(item?.fieldId ?? '').trim();
+      const title = text(item?.title, 200);
+      if (!allowedFields.has(fieldId) || !title) continue;
+      if (creates.some((c) => c.fieldId === fieldId && c.title.toLowerCase() === title.toLowerCase())) continue;
+      const create = { fieldId, title };
+      const description = text(item?.description, 4000);
+      if (description) create.description = description;
+      for (const key of ['urgency', 'value', 'interest', 'influence']) {
+        const value = score(item?.[key]);
+        if (value) create[key] = value;
+      }
+      const goalHorizon = horizon(item?.goalHorizon);
+      if (goalHorizon) create.goalHorizon = goalHorizon;
+      const duration = minutes(item?.duration);
+      if (duration) create.duration = duration;
+      const steps = cleanSteps(item?.steps).map(({ title: stepTitle, estimatedMinutes }) => ({
+        title: stepTitle, ...(estimatedMinutes ? { estimatedMinutes } : {}),
+      }));
+      if (steps.length) create.steps = steps;
+      const dueAt = moment(item?.dueAt);
+      if (dueAt) create.dueAt = dueAt;
+      creates.push(create);
+    }
+  }
+  const limitedCreates = creates.slice(0, 5);
+  if (!answer && !limited.length && !limitedEdits.length && !limitedCreates.length) throw badAnswer();
+  return { answer, picks: limited, edits: limitedEdits, creates: limitedCreates };
 }
 
 /* ---------- entry ---------- */
@@ -374,8 +459,10 @@ export async function draftFor(userId, body = {}) {
   }
 
   let data = [];
+  let fields = [];
   if (kind === 'dependencies' || kind === 'next') {
     data = kind === 'dependencies' ? readCandidates(body.candidates) : readScope(body.tasks);
+    if (kind === 'next') fields = readFields(body.fields);
     if (!data.length) {
       throw new HttpError(400, kind === 'dependencies'
         ? 'There are no other open tasks to compare with'
@@ -388,7 +475,7 @@ export async function draftFor(userId, body = {}) {
 
   let answer;
   try {
-    answer = await callProvider(key, systemFor(kind), userFor(kind, prompt, context, data));
+    answer = await callProvider(key, systemFor(kind), userFor(kind, prompt, context, data, fields));
   } catch (err) {
     if (err instanceof HttpError) throw err;
     throw new HttpError(502, err?.name === 'TimeoutError'
@@ -398,8 +485,9 @@ export async function draftFor(userId, body = {}) {
 
   const raw = parseJson(answer);
   const allowed = new Set(data.map((row) => row.id));
+  const allowedFields = new Set(fields.map((f) => f.id));
   const draft = kind === 'dependencies' ? cleanDependencies(raw, allowed)
-    : kind === 'next' ? cleanNext(raw, allowed)
+    : kind === 'next' ? cleanNext(raw, allowed, allowedFields)
       : clean(kind, raw);
   return { kind, provider: key.provider, model: key.model, draft };
 }

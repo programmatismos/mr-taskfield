@@ -27,7 +27,7 @@ function browserOptions() {
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: /browser-smoke\.spec\.mjs/,
+  testMatch: /.*\.spec\.mjs/,
   workers: 1,
   timeout: 60_000,
   expect: { timeout: 10_000 },

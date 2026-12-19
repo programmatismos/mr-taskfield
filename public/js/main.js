@@ -1482,6 +1482,7 @@ document.addEventListener('click', async (ev) => {
         scope,
         providerName,
         openTask: (id) => navigate(`#/task/${id}`),
+        onApplied: () => render(),
         focus: t?.title || 'This task',
       });
       break;
@@ -1497,6 +1498,7 @@ document.addEventListener('click', async (ev) => {
         scope,
         providerName,
         openTask: (id) => navigate(`#/task/${id}`),
+        onApplied: () => render(),
         focus: noteText ? `Note: ${noteText}` : 'This note',
       });
       break;
@@ -1509,6 +1511,7 @@ document.addEventListener('click', async (ev) => {
         scope: action === 'ai-next' ? { kind: 'field', fieldId: id } : { kind: 'all' },
         providerName,
         openTask: (taskId) => navigate(`#/task/${taskId}`),
+        onApplied: () => render(),
       });
       break;
     }
@@ -1521,6 +1524,7 @@ document.addEventListener('click', async (ev) => {
         scope: view.kind === 'field' ? { kind: 'field', fieldId: view.fieldId } : { kind: 'all' },
         providerName,
         openTask: (taskId) => navigate(`#/task/${taskId}`),
+        onApplied: () => render(),
         focus: `Prioritize ${label}`,
       });
       break;
@@ -1817,6 +1821,7 @@ function openRowMenu(anchor, task) {
             scope: { kind: 'task', taskId: task.id },
             providerName,
             openTask: (taskId) => navigate(`#/task/${taskId}`),
+            onApplied: () => render(),
             focus: task.title,
           });
           return;

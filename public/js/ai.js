@@ -1,5 +1,5 @@
 import {
-  aiApi, api, fieldOf, taskOf, openTasks, dependsOnOf, dependentsOf, isOpen, blockedInfo, stepProgress,
+  store, aiApi, api, fieldOf, taskOf, stepsOf, openTasks, dependsOnOf, dependentsOf, isOpen, blockedInfo,
   formatDateTime, formatDuration, HORIZONS,
 } from './store.js';
 import { esc, toast, openDialog } from './ui.js';
@@ -288,14 +288,28 @@ function editRow(edit) {
   const task = taskOf(edit.id);
   if (!task) return '';
   const bits = [];
+  if (edit.title && edit.title !== task.title) bits.push(`Title ${task.title} → ${edit.title}`);
+  if (edit.description) bits.push(`Description: ${short(edit.description, 160)}`);
   for (const attr of ATTRS) {
     if (!edit[attr.key]) continue;
     const now = task[attr.key] === null || task[attr.key] === undefined ? 'unset' : task[attr.key];
     bits.push(`${attr.label} ${now} → ${edit[attr.key]}`);
   }
+  if (edit.goalHorizon) bits.push(`Horizon ${horizonLabel(task.goalHorizon)} → ${horizonLabel(edit.goalHorizon)}`);
+  if (edit.duration) {
+    const now = task.duration ? formatDuration(task.duration) : 'no estimate';
+    bits.push(`Duration ${now} → ${formatDuration(edit.duration)}`);
+  }
   if (edit.dueAt) {
     const now = task.dueAt ? formatDateTime(task.dueAt) : 'no date';
     bits.push(`Due ${now} → ${formatDateTime(edit.dueAt)}`);
+  }
+  if (edit.dependsOn) {
+    const names = edit.dependsOn.map((id) => taskOf(id)?.title).filter(Boolean);
+    bits.push(names.length ? `Waits for: ${names.join(', ')}` : 'No waiting tasks');
+  }
+  if (edit.steps?.length) {
+    bits.push(`Steps: ${edit.steps.map((s) => `${s.done === true ? '✓ ' : ''}${s.title}${s.estimatedMinutes ? ` (${s.estimatedMinutes} min)` : ''}`).join(' · ')}`);
   }
   if (!bits.length) return '';
   return `
@@ -305,6 +319,26 @@ function editRow(edit) {
         <label class="small" for="${esc(`ai-edit-${edit.id}`)}">${esc(task.title)}</label>
         <p class="small" style="margin:0">${esc(bits.join(' · '))}</p>
         ${edit.why ? `<p class="small muted" style="margin:0">${esc(edit.why)}</p>` : ''}
+      </div>
+    </div>`;
+}
+
+/** One proposed new task. It is created only when its box is ticked. */
+function createRow(create, index) {
+  const fieldName = fieldOf(create.fieldId)?.name || 'Field';
+  const bits = [];
+  for (const attr of ATTRS) if (create[attr.key]) bits.push(`${attr.label} ${create[attr.key]}`);
+  if (create.goalHorizon) bits.push(`Horizon ${horizonLabel(create.goalHorizon)}`);
+  if (create.duration) bits.push(`Duration ${formatDuration(create.duration)}`);
+  if (create.dueAt) bits.push(`Due ${formatDateTime(create.dueAt)}`);
+  if (create.steps?.length) bits.push(`Steps: ${create.steps.map((s) => `${s.title}${s.estimatedMinutes ? ` (${s.estimatedMinutes} min)` : ''}`).join(' · ')}`);
+  return `
+    <div class="ai-part">
+      <input type="checkbox" id="${esc(`ai-create-${index}`)}" data-create="${index}" checked>
+      <div class="ai-part-body">
+        <label class="small" for="${esc(`ai-create-${index}`)}">New task in ${esc(fieldName)}: ${esc(create.title)}</label>
+        ${create.description ? `<p class="small" style="margin:0">${esc(short(create.description, 200))}</p>` : ''}
+        ${bits.length ? `<p class="small muted" style="margin:0">${esc(bits.join(' · '))}</p>` : ''}
       </div>
     </div>`;
 }
@@ -322,13 +356,17 @@ function adviceHtml(draft) {
       </li>`;
   }).join('');
   const edits = (draft.edits || []).map(editRow).filter(Boolean).join('');
+  const creates = (draft.creates || []).map(createRow).join('');
   return `
     ${draft.answer ? `<p class="ai-answer">${esc(draft.answer)}</p>` : ''}
-    ${picks ? `<ol class="ai-picks">${picks}</ol>` : '<p class="small muted" style="margin:0">The model named no single task.</p>'}
+    ${picks ? `<ol class="ai-picks">${picks}</ol>` : (creates ? '' : '<p class="small muted" style="margin:0">The model named no single task.</p>')}
     ${edits ? `
       <p class="small muted" style="margin:14px 0 6px">Suggested edits: tick the ones you agree with, then press Apply chosen. The answer is asked again after the change.</p>
       <div class="ai-parts">${edits}</div>` : ''}
-    <p class="small muted" style="margin:8px 0 0">Open a task to act on it. Change a score or a due date, then ask again so the answer is recalculated.</p>`;
+    ${creates ? `
+      <p class="small muted" style="margin:14px 0 6px">Suggested new tasks: tick the ones to add, then press Apply chosen.</p>
+      <div class="ai-parts">${creates}</div>` : ''}
+    <p class="small muted" style="margin:8px 0 0">Open a task to act on it. Tick edits or new tasks, then press Apply chosen.</p>`;
 }
 
 /**
@@ -336,7 +374,7 @@ function adviceHtml(draft) {
  * tasks it shows with their scores, so the answer cannot name a task that is not
  * on screen, and nothing is written.
  */
-export function openAiAdvice({ scope, providerName, openTask, focus = '' }) {
+export function openAiAdvice({ scope, providerName, openTask, onApplied, focus = '' }) {
   let base = openTasks();
   if (scope.kind === 'field') base = base.filter((t) => t.fieldId === scope.fieldId);
   else if (scope.kind === 'task') {
@@ -360,9 +398,7 @@ export function openAiAdvice({ scope, providerName, openTask, focus = '' }) {
   };
   const payload = () => scopeTasks()
     .slice(0, 80)
-    .map((t) => {
-    const progress = stepProgress(t.id);
-    return {
+    .map((t) => ({
       id: t.id,
       title: t.title,
       field: fieldOf(t.fieldId)?.name || '',
@@ -376,14 +412,14 @@ export function openAiAdvice({ scope, providerName, openTask, focus = '' }) {
       blocked: blockedInfo(t).blocked,
       dependsOn: dependsOnOf(t.id),
       waitingOn: dependentsOf(t.id).filter((id) => { const w = taskOf(id); return w && isOpen(w); }),
-      steps: progress ? `${progress.done}/${progress.total}` : '',
-    };
-    });
+      steps: stepsOf(t.id).slice(0, 20).map((s) => ({ title: s.title, done: !!s.done })),
+      description: t.description || '',
+    }));
 
   const title = focus ? 'Ask AI' : 'Ask AI what to work on';
   openDialog({
     title,
-    sub: `${label}${focus ? ` · ${focus}` : ''} · ${tasks.length} open task${tasks.length === 1 ? '' : 's'}. Only their scores, dates, dependency links and waiting counts are sent, with your request.`,
+    sub: `${label}${focus ? ` · ${focus}` : ''} · ${tasks.length} open task${tasks.length === 1 ? '' : 's'}. Only their scores, dates, steps, descriptions and dependency links are sent, with your request and the field list.`,
     wide: true,
     body: `
       <div class="stack" style="gap:10px">
@@ -426,12 +462,14 @@ export function openAiAdvice({ scope, providerName, openTask, focus = '' }) {
             prompt: askBox.value.trim(),
             context: { field: scope.kind === 'all' ? '' : label, focus },
             tasks: payload(),
+            fields: store.fields.map((f) => ({ id: f.id, name: f.name })),
           });
           result.innerHTML = adviceHtml(out.draft);
           result.hidden = false;
           askBtn.textContent = 'Ask again';
-          applyBtn.hidden = !result.querySelector('[data-edit]');
-          if (applyAllBtn) applyAllBtn.hidden = !result.querySelector('[data-edit]');
+          const hasChanges = !!result.querySelector('[data-edit], [data-create]');
+          applyBtn.hidden = !hasChanges;
+          if (applyAllBtn) applyAllBtn.hidden = !hasChanges;
         } catch (err) {
           showError(err.message);
           askBtn.textContent = 'Ask';
@@ -442,61 +480,96 @@ export function openAiAdvice({ scope, providerName, openTask, focus = '' }) {
 
       askBtn.addEventListener('click', ask);
 
-      // Only the ticked edits are saved, then the question is asked again on the new numbers.
-      applyBtn.addEventListener('click', async () => {
-        const boxes = [...result.querySelectorAll('[data-edit]:checked')];
-        if (!boxes.length) {
-          showError('Tick at least one edit to apply, or close.');
+      // Existing steps keep their id and done flag unless the AI changes them.
+      const editPayload = (edit, task) => {
+        const patch = {};
+        for (const key of [...ATTRS.map((a) => a.key), 'dueAt']) if (edit[key]) patch[key] = edit[key];
+        if (edit.title) patch.title = edit.title;
+        if (edit.description) patch.description = edit.description;
+        if (edit.goalHorizon) patch.goalHorizon = edit.goalHorizon;
+        if (edit.duration) patch.duration = edit.duration;
+        if (edit.dependsOn) patch.dependsOn = edit.dependsOn.filter((id) => taskOf(id));
+        if (edit.steps?.length) {
+          const current = stepsOf(task.id);
+          patch.steps = edit.steps.map((step) => {
+            const old = current.find((s) => s.title.trim().toLowerCase() === step.title.trim().toLowerCase());
+            return {
+              id: old?.id || null,
+              title: step.title,
+              estimatedMinutes: step.estimatedMinutes ?? old?.estimatedMinutes ?? null,
+              done: typeof step.done === 'boolean' ? step.done : !!(old?.done),
+            };
+          });
+        }
+        return patch;
+      };
+
+      const createPayload = (create) => {
+        const payload = { fieldId: create.fieldId, title: create.title };
+        if (create.description) payload.description = create.description;
+        for (const key of ['urgency', 'value', 'interest', 'influence']) if (create[key]) payload[key] = create[key];
+        if (create.goalHorizon) payload.goalHorizon = create.goalHorizon;
+        if (create.duration) payload.duration = create.duration;
+        if (create.dueAt) payload.dueAt = create.dueAt;
+        if (create.steps?.length) {
+          payload.steps = create.steps.map((step) => ({
+            title: step.title,
+            estimatedMinutes: step.estimatedMinutes ?? null,
+            done: false,
+          }));
+        }
+        return payload;
+      };
+
+      // Only the ticked edits and new tasks are saved, then the question is asked again.
+      const applyChanges = async ({ all = false } = {}) => {
+        if (!out) return;
+        const editBoxes = [...result.querySelectorAll('[data-edit]')].filter((box) => all || box.checked);
+        const createBoxes = [...result.querySelectorAll('[data-create]')].filter((box) => all || box.checked);
+        if (!editBoxes.length && !createBoxes.length) {
+          showError('Tick at least one change to apply, or close.');
           return;
         }
         showError('');
-        applyBtn.disabled = true;
+        const buttons = [applyBtn, applyAllBtn].filter(Boolean);
+        for (const button of buttons) button.disabled = true;
         applyBtn.textContent = 'Saving…';
+        if (applyAllBtn) applyAllBtn.textContent = 'Saving…';
         try {
           let saved = 0;
-          for (const box of boxes) {
-            const edit = out?.draft.edits?.find((e) => e.id === box.dataset.edit);
-            if (!edit) continue;
-            const patch = {};
-            for (const key of [...ATTRS.map((a) => a.key), 'dueAt']) if (edit[key]) patch[key] = edit[key];
+          for (const box of editBoxes) {
+            const edit = out.draft.edits?.find((e) => e.id === box.dataset.edit);
+            const task = edit && taskOf(edit.id);
+            if (!edit || !task) continue;
+            const patch = editPayload(edit, task);
             if (!Object.keys(patch).length) continue;
             await api.updateTask(edit.id, patch);
             saved += 1;
           }
-          toast(`${saved} edit${saved === 1 ? '' : 's'} saved — asking again`);
+          let created = 0;
+          for (const box of createBoxes) {
+            const create = out.draft.creates?.[Number(box.dataset.create)];
+            if (!create || !fieldOf(create.fieldId)) continue;
+            await api.createTask(createPayload(create));
+            created += 1;
+          }
+          if (onApplied) onApplied();
+          const parts = [];
+          if (saved) parts.push(`${saved} edit${saved === 1 ? '' : 's'} saved`);
+          if (created) parts.push(`${created} new task${created === 1 ? '' : 's'} added`);
+          toast(`${parts.join(', ')} — asking again`);
           await ask();
         } catch (err) {
           showError(err.message);
         } finally {
-          applyBtn.disabled = false;
+          for (const button of buttons) button.disabled = false;
           applyBtn.textContent = 'Apply chosen';
+          if (applyAllBtn) applyAllBtn.textContent = 'Apply all';
         }
-      });
+      };
 
-      if (applyAllBtn) applyAllBtn.addEventListener('click', async () => {
-        const edits = out?.draft.edits || [];
-        if (!edits.length) return;
-        showError('');
-        applyAllBtn.disabled = true;
-        applyAllBtn.textContent = 'Saving…';
-        try {
-          let saved = 0;
-          for (const edit of edits) {
-            const patch = {};
-            for (const key of [...ATTRS.map((a) => a.key), 'dueAt']) if (edit[key]) patch[key] = edit[key];
-            if (!Object.keys(patch).length) continue;
-            await api.updateTask(edit.id, patch);
-            saved += 1;
-          }
-          toast(`${saved} edit${saved === 1 ? '' : 's'} saved — asking again`);
-          await ask();
-        } catch (err) {
-          showError(err.message);
-        } finally {
-          applyAllBtn.disabled = false;
-          applyAllBtn.textContent = 'Apply all';
-        }
-      });
+      applyBtn.addEventListener('click', () => applyChanges());
+      if (applyAllBtn) applyAllBtn.addEventListener('click', () => applyChanges({ all: true }));
 
       el.addEventListener('click', (ev) => {
         const pick = ev.target.closest('[data-ai-open]');
