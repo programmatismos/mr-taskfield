@@ -14,7 +14,7 @@ import {
   createAgentToken, listAgentTokens, revokeAgentToken,
   listDevices, revokeDevice, revokeOtherDevices, resetDevices, enforceSeats, clearRevokedDevices,
 } from './auth.js';
-import { pullChanges, pushChanges, requireDevice, acknowledgeDeviceCursor, storedCursor } from './sync.js';
+import { pullChanges, pushChanges, requireDevice, acknowledgeDeviceCursor, storedCursor, dataEpochFor } from './sync.js';
 import {
   accountSnapshot, setDisplayName, activateLicense, deactivateLicense, deleteAccount,
   readPreferences, setPriorityUrgency,
@@ -700,8 +700,9 @@ const routes = [
   }],
   ['POST', /^\/api\/import$/, async (req, res, _params, actor) => {
     const body = await readBody(req);
-    const result = importBackup(body.data ?? body, actor.userId, { replace: body.replace === true });
-    return send(res, 200, { ...getState(), imported: result });
+    const replace = body.replace === true;
+    const result = importBackup(body.data ?? body, actor.userId, { replace });
+    return send(res, 200, { ...getState(), imported: result, ...(replace ? { epoch: dataEpochFor(actor.userId) } : {}) });
   }],
   ['POST', /^\/api\/fields$/, async (req, res) => {
     const body = await readBody(req);
@@ -1067,6 +1068,7 @@ async function handleRequest(req, res) {
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       if (status === 500) console.error(err);
+      if (err?.retryAfter) res.setHeader('retry-after', String(err.retryAfter));
       send(res, status, { error: err.message || 'Something went wrong' });
     }
     return;

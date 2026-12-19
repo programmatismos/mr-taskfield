@@ -59,10 +59,15 @@ async function startPolar(t) {
   return { port, requests };
 }
 
-async function startResend(t) {
+async function startResend(t, { status = 200 } = {}) {
   const sent = [];
   const { port } = await startMock(t, async ({ req, res, body }) => {
     sent.push({ method: req.method, url: req.url, headers: req.headers, body });
+    if (status !== 200) {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'mailbox is full' }));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ id: `email-${sent.length}` }));
   });
@@ -131,7 +136,11 @@ async function startServer(t, env = {}) {
     });
     await rm(dataDir, { recursive: true, force: true });
   });
-  return { base: `http://127.0.0.1:${port}`, adminBase: `http://127.0.0.1:${port}${ADMIN_PATH}` };
+  return {
+    base: `http://127.0.0.1:${port}`,
+    adminBase: `http://127.0.0.1:${port}${ADMIN_PATH}`,
+    output: () => output,
+  };
 }
 
 async function json(res, expectedStatus = 200) {
@@ -315,6 +324,78 @@ test('the public Buy page starts a Polar sandbox checkout and the paid order del
   const account = await json(activation);
   assert.equal(account.plan.id, 'pro');
   assert.equal(account.plan.seats, 2);
+});
+
+test('the public Buy page limits checkout starts per address and logs the limit', async (t) => {
+  const polar = await startPolar(t);
+  const resend = await startResend(t);
+  const server = await startServer(t, {
+    POLAR_ACCESS_TOKEN: 'polar_test_token',
+    POLAR_PRODUCT_ID: PRODUCT_ID,
+    POLAR_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    POLAR_SERVER: 'sandbox',
+    POLAR_API_BASE: `http://127.0.0.1:${polar.port}`,
+    RESEND_API_KEY: 're_test_key',
+    MAIL_FROM: FROM,
+    RESEND_API_BASE: `http://127.0.0.1:${resend.port}`,
+  });
+  const checkout = (n) => fetch(`${server.base}/api/buy/checkout`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: `buyer${n}@example.com`, name: 'Buyer' }),
+  });
+  for (let i = 0; i < 20; i += 1) await json(await checkout(i));
+  assert.equal(polar.requests.length, 20);
+
+  const limited = await checkout(20);
+  const data = await limited.json();
+  assert.equal(limited.status, 429, JSON.stringify(data));
+  assert.match(data.error, /Too many checkout requests/i);
+  assert.ok(Number(limited.headers.get('retry-after')) > 0, 'retry-after tells the caller when to try again');
+  assert.equal(polar.requests.length, 20, 'a limited request must not call Polar');
+  await waitFor(() => /\[buy\] Checkout limit reached for .*; try again in \d+s/.test(server.output()));
+});
+
+test('failed checkout and licence email calls are written to the log', async (t) => {
+  const polar = await startMock(t, async ({ res }) => {
+    res.writeHead(500, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ detail: 'Polar is having a bad day' }));
+  });
+  const resend = await startResend(t, { status: 500 });
+  const server = await startServer(t, {
+    POLAR_ACCESS_TOKEN: 'polar_test_token',
+    POLAR_PRODUCT_ID: PRODUCT_ID,
+    POLAR_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    POLAR_SERVER: 'sandbox',
+    POLAR_API_BASE: `http://127.0.0.1:${polar.port}`,
+    RESEND_API_KEY: 're_test_key',
+    MAIL_FROM: FROM,
+    RESEND_API_BASE: `http://127.0.0.1:${resend.port}`,
+  });
+
+  // A failed public checkout answers 502 and leaves a log line.
+  const failed = await fetch(`${server.base}/api/buy/checkout`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: EMAIL, name: 'Buyer' }),
+  });
+  const failedBody = await failed.json();
+  assert.equal(failed.status, 502, JSON.stringify(failedBody));
+  assert.match(failedBody.error, /Polar did not create the checkout/);
+  await waitFor(() => /\[payments\] Polar checkout failed for order ord-[^:]+: 500 Polar is having a bad day/.test(server.output()));
+
+  // A paid order whose licence email fails logs the failure, once per send.
+  const admin = await adminLogin(server.adminBase);
+  const created = await json(await admin('/api/orders', {
+    method: 'POST',
+    body: { customerEmail: EMAIL, customerName: 'Buyer', seats: 2, amount: 20, currency: 'USD' },
+  }), 201);
+  const orderId = created.order.id;
+  await json(await admin(`/api/orders/${orderId}/pay`, { method: 'POST', body: {} }));
+  const manual = await admin(`/api/orders/${orderId}/email`, { method: 'POST', body: {} });
+  const manualBody = await manual.json();
+  assert.equal(manual.status, 502, JSON.stringify(manualBody));
+  await waitFor(() => new RegExp(`\\[email\\] Licence email failed for order ${orderId} \\(manual resend\\): Resend did not send the email \\(500\\)`).test(server.output()));
 });
 
 test('the public Buy page is off when Polar or email is not set', async (t) => {

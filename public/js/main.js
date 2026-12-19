@@ -510,8 +510,16 @@ function syncPanel() {
   const rejected = sync.lastRejected.length
     ? `<div class="small warn" style="margin-top:8px"><b>Some changes were not saved.</b> ${esc(sync.lastRejected.map((r) => `${r.label}: ${r.reason}`).join(' · '))}</div>`
     : '';
+  const anyReplaced = sync.lastConflicts.some((c) => c.replaced);
+  const anyChanged = sync.lastConflicts.some((c) => !c.replaced);
+  const conflictLine = (c) => {
+    if (c.replaced) return `${c.label}: dropped because your data was replaced on another device`;
+    if (c.deleted) return `${c.label}: that item was deleted on another device`;
+    return `${c.label}: ${c.winner ? `the version from ${c.winner} won` : 'the newer version on the server won'}`;
+  };
+  const conflictEnd = anyChanged ? ' The winning version replaced the change from this device.' : ' This device now shows the replaced data.';
   const conflicts = sync.lastConflicts.length
-    ? `<div class="small warn" style="margin-top:8px"><b>Another device changed the same item.</b> ${esc(sync.lastConflicts.map((c) => `${c.label}: ${c.winner ? `the version from ${c.winner} won` : 'the newer version on the server won'}`).join(' · '))}. The winning version replaced the change from this device. <button class="btn btn-sm" data-action="dismiss-sync-conflicts">Dismiss</button></div>`
+    ? `<div class="small warn" style="margin-top:8px"><b>${anyReplaced ? 'Another device replaced your data.' : 'Another device changed the same item.'}</b> ${esc(sync.lastConflicts.map(conflictLine).join(' · '))}.${conflictEnd} <button class="btn btn-sm" data-action="dismiss-sync-conflicts">Dismiss</button></div>`
     : '';
   const syncCard = card('Sync', `
             <div class="spread" style="gap:10px">
@@ -1196,7 +1204,7 @@ document.addEventListener('click', async (ev) => {
       render();
       toast(sync.status === 'error'
         ? (sync.error || 'The server could not finish the sync. Try Sync now.')
-        : sync.lastConflicts.length ? 'Synced, but another device won a conflict' : changed ? 'Synced' : 'Already up to date');
+        : sync.lastConflicts.length ? (sync.lastConflicts.some((c) => c.replaced) ? 'Synced, but your data was replaced on another device' : 'Synced, but another device won a conflict') : changed ? 'Synced' : 'Already up to date');
       break;
     }
     case 'dismiss-sync-conflicts':

@@ -283,7 +283,11 @@ export const api = {
     const out = await request('POST', '/api/import', { data, replace });
     // Replace makes the server copy the truth: queued rows from this device must
     // not push later and bring removed rows back.
-    if (replace && signedIn()) (await syncApi()).clearOutbox();
+    if (replace && signedIn()) {
+      const sync = await syncApi();
+      sync.rememberEpoch(out.epoch);
+      sync.clearOutbox();
+    }
     return out;
   },
 };

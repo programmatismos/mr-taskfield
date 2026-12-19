@@ -38,6 +38,14 @@ CREATE TABLE IF NOT EXISTS sync_row_devices (
   PRIMARY KEY (user_id, entity, entity_id, rev)
 );
 
+-- Bumped by a full backup replace. Devices stamp queued rows with the epoch they
+-- last saw, so rows made before a replace are dropped instead of coming back.
+CREATE TABLE IF NOT EXISTS user_data_epochs (
+  user_id TEXT PRIMARY KEY,
+  epoch INTEGER NOT NULL DEFAULT 0,
+  replaced_at TEXT
+);
+
 CREATE TRIGGER IF NOT EXISTS trg_fields_change_insert AFTER INSERT ON fields BEGIN
   INSERT INTO sync_changes (user_id, entity, entity_id, rev, kind, at)
   VALUES (NEW.user_id, 'field', NEW.id, NEW.rev,
@@ -103,6 +111,20 @@ const camelField = (r) => ({
 
 const placeholders = (n) => new Array(n).fill('?').join(',');
 
+/** How many times this user's data was replaced. Devices learn it from pull. */
+export function dataEpochFor(userId) {
+  return db.prepare('SELECT epoch FROM user_data_epochs WHERE user_id = ?').get(userId)?.epoch ?? 0;
+}
+
+/** Records a full replace. Called inside the replace transaction. */
+export function bumpDataEpoch(userId) {
+  const stamp = now();
+  db.prepare(`INSERT INTO user_data_epochs (user_id, epoch, replaced_at) VALUES (?, 1, ?)
+    ON CONFLICT(user_id) DO UPDATE SET epoch = epoch + 1, replaced_at = excluded.replaced_at`)
+    .run(userId, stamp);
+  return dataEpochFor(userId);
+}
+
 /**
  * Everything this user changed after `cursor`, as full snapshots. Tombstones come
  * back as `{ id, rev, deleted: true }` so a client removes rows rather than
@@ -136,7 +158,7 @@ export function pullChanges({ userId, deviceId = null, cursor = null, limit = 20
   // applied is therefore sent again rather than skipped.
   const nextCursor = page.length ? page[page.length - 1].seq : from;
 
-  return { cursor: nextCursor, hasMore, fields, tasks };
+  return { cursor: nextCursor, hasMore, epoch: dataEpochFor(userId), fields, tasks };
 }
 
 function hydrateFields(userId, changes) {
@@ -329,6 +351,7 @@ export function pushChanges({ userId, deviceId, cursor = null, rows = [] }) {
   const applied = [];
   const conflicts = [];
   const rejected = [];
+  const epoch = dataEpochFor(userId);
 
   // Fields first: a task can only land in a field that exists. Tasks that wait on
   // another task in the same batch go after it, so a local id can be mapped first.
@@ -346,6 +369,11 @@ export function pushChanges({ userId, deviceId, cursor = null, rows = [] }) {
     }
     if (!row.id) {
       rejected.push({ entity, id: null, reason: 'A row needs an id' });
+      continue;
+    }
+    // A row queued before another device replaced the data must not come back.
+    if (Number.isFinite(row.epoch) && row.epoch < epoch) {
+      conflicts.push({ entity, id: row.id, replaced: true, current: null, winner: null });
       continue;
     }
     try {

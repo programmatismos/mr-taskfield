@@ -615,7 +615,13 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
     const key = String(ip || 'unknown');
     const nowMs = Date.now();
     const recent = (buyHits.get(key) || []).filter((t) => nowMs - t < BUY_WINDOW_MS);
-    if (recent.length >= BUY_MAX_PER_IP) throw new HttpError(429, 'Too many checkout requests. Try again later.');
+    if (recent.length >= BUY_MAX_PER_IP) {
+      const wait = Math.max(1, Math.ceil((recent[0] + BUY_WINDOW_MS - nowMs) / 1000));
+      console.warn(`[buy] Checkout limit reached for ${key}; try again in ${wait}s`);
+      const err = new HttpError(429, 'Too many checkout requests. Try again later.');
+      err.retryAfter = wait;
+      throw err;
+    }
     recent.push(nowMs);
     buyHits.set(key, recent);
     if (buyHits.size > 1000) {
@@ -697,6 +703,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
         signal: AbortSignal.timeout(20_000),
       });
     } catch (err) {
+      console.warn(`[payments] Polar checkout failed for order ${id}: could not reach Polar (${err.message})`);
       throw new HttpError(502, `Could not reach Polar: ${err.message}`);
     }
     let data = {};
@@ -705,6 +712,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       const detail = typeof data?.detail === 'string'
         ? data.detail
         : (data?.error_description || data?.error || data?.detail?.[0]?.msg || '');
+      console.warn(`[payments] Polar checkout failed for order ${id}: ${response.status}${detail ? ` ${detail}` : ''}`);
       throw new HttpError(502, `Polar did not create the checkout (${response.status})${detail ? `: ${detail}` : ''}`);
     }
     const stamp = now();
@@ -1079,6 +1087,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
         idempotencyKey: claimKey,
       });
     } catch (err) {
+      console.warn(`[email] Licence email failed for order ${orderId}${manual ? ' (manual resend)' : ''}: ${err.message}`);
       // A network error may have reached Resend, so keep the claim key for the retry.
       // Resend answering with an error means no email went out; the next try gets a new key.
       releaseLicenceEmail(orderId, err.message, { keepKey: !err.reached });
@@ -1095,7 +1104,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
     if (!emailOn()) return;
     sendLicenceEmail(orderId).then(
       (out) => { if (out.sent) console.log(`[email] Licence key emailed for order ${orderId}`); },
-      (err) => { console.warn(`[email] Licence email failed for order ${orderId}: ${err.message}`); },
+      () => { /* sendLicenceEmail already logged the failure */ },
     );
   }
 
@@ -1246,12 +1255,19 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       reason: a.reason,
     }));
 
+    const usage = {
+      signups: accounts.length,
+      paidOrders: orders.filter((o) => o.status === 'paid').length,
+      failedEmails: orders.filter((o) => o.status === 'paid' && o.emailError).length,
+    };
+
     return {
       orders,
       licences,
       accounts,
       actions,
       attention,
+      usage,
       payments: {
         polar: {
           checkout: polarCheckoutOn(),

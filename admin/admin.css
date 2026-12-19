@@ -95,6 +95,19 @@ button.small { height: 26px; padding: 0 8px; font-size: 12px; }
 .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
 .tabs button.active { background: var(--text); border-color: var(--text); color: var(--surface); }
 
+.usage-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin: 0 0 14px;
+  padding: 9px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.usage-line .bad { color: var(--bad-text); font-weight: 600; }
+
 .grid-form {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));

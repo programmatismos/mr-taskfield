@@ -364,6 +364,13 @@ function actionsView(data) {
 function dashboardView() {
   const data = state.data ?? { orders: [], licences: [], accounts: [], actions: [] };
   const counts = { orders: data.orders.length, licences: data.licences.length, accounts: data.accounts.length, actions: (data.actions ?? []).length };
+  const usage = data.usage ?? { signups: data.accounts.length, paidOrders: 0, failedEmails: 0 };
+  const plural = (n, one, many) => `${esc(n)} ${n === 1 ? one : many}`;
+  const usageLine = `<div class="usage-line" data-usage>
+      <span>${plural(usage.signups, 'sign-up', 'sign-ups')}</span>
+      <span>${plural(usage.paidOrders, 'paid order', 'paid orders')}</span>
+      <span class="${usage.failedEmails ? 'bad' : ''}">${plural(usage.failedEmails, 'failed email', 'failed emails')}</span>
+    </div>`;
   let body = '';
   if (state.tab === 'orders') body = ordersView(data);
   else if (state.tab === 'licences') body = licencesView(data);
@@ -380,6 +387,7 @@ function dashboardView() {
       <button type="button" data-tab="accounts" class="${state.tab === 'accounts' ? 'active' : ''}">Accounts (${counts.accounts})</button>
       <button type="button" data-tab="actions" class="${state.tab === 'actions' ? 'active' : ''}">Action log (${counts.actions})</button>
     </div>
+    ${usageLine}
     ${state.message ? `<p class="notice">${esc(state.message)}</p>` : ''}
     ${state.error ? `<p class="error">${esc(state.error)}</p>` : ''}
     ${body}`;

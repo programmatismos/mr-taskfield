@@ -313,6 +313,7 @@ test('a failed licence email can be retried and then succeeds', async (t) => {
   assert.equal(latest.emailSentAt, null);
   assert.match(latest.emailError, /temporary failure/);
   assert.equal(resend.sent.length, 1);
+  assert.deepEqual(overview.usage, { signups: overview.accounts.length, paidOrders: 1, failedEmails: 1 });
 
   const retry = await json(await admin(`/api/orders/${order.id}/email`, { method: 'POST', body: {} }));
   assert.equal(retry.sent, true);
@@ -324,6 +325,7 @@ test('a failed licence email can be retried and then succeeds', async (t) => {
   assert.equal(resend.sent.length, 2);
   assert.deepEqual(resend.sent[1].body.to, [EMAIL]);
   assert.match(resend.sent[1].body.text, new RegExp(key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(overview.usage.failedEmails, 0);
 });
 
 test('licences expiring soon appear in admin attention and email one reminder', async (t) => {

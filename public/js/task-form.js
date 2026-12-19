@@ -718,7 +718,11 @@ export async function saveForm(nav) {
     const out = form.draft.id ? await api.updateTask(form.draft.id, payload) : await api.createTask(payload);
     markClean();
     nav.afterSave(form.draft.id, form.draft.fieldId, form.ctx);
-    if (out?.conflict) toast('Another device changed this task. The newer version was kept.', { important: true });
+    if (out?.conflict) toast(out.replaced
+      ? 'Your data was replaced on another device. The change from this device was dropped.'
+      : out.deleted
+        ? 'Another device deleted this task. The change from this device was dropped.'
+        : 'Another device changed this task. The newer version was kept.', { important: true });
     else if (out?.rejected) toast('That change was not saved. Open Settings → Sync for details.', { important: true });
     else if (out?.queued) toast('Saved on this device. It will sync when the connection returns.', { important: true });
   } catch (err) {

@@ -168,6 +168,10 @@ test('sign-in, sync notices, error state and the admin Action log', async ({ pag
   await page.locator('form[data-form="login"] input[name="password"]').fill(ADMIN_PASSWORD);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+  const usageLine = page.locator('[data-usage]');
+  await expect(usageLine).toContainText('0 sign-ups');
+  await expect(usageLine).toContainText('1 paid order');
+  await expect(usageLine).toContainText('0 failed emails');
 
   // Open the Action log tab and check the Licence column and action rows.
   await page.locator('[data-tab="actions"]').click();

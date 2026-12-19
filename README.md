@@ -158,7 +158,10 @@ To set it up:
    (default `2`) and `BUY_TERM_DAYS` (default `365`). It starts a new pending
    order and a Polar checkout. After payment, the webhook issues the key and
    Resend emails it to the customer. The page is on only when Polar checkout,
-   the Polar webhook and Resend email are all set. Set `CHECKOUT_URL` to
+   the Polar webhook and Resend email are all set. Each address can start at
+   most 20 checkouts in 10 minutes. A blocked checkout and a failed checkout
+   or licence email each write a line to the server log with `[buy]`,
+   `[payments]` or `[email]`. Set `CHECKOUT_URL` to
    `https://<your-server-address>/buy` so the Licence tab has a Buy link.
 2. In Polar, create an organization access token and copy the product ID.
 3. In Polar Settings -> Webhooks, add an endpoint with URL

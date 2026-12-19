@@ -38,6 +38,7 @@ export function clearSyncNotices() {
 const cursorKey = (userId) => `fields.sync.cursor.${userId}`;
 const deviceKey = (userId) => `fields.sync.device.${userId}`;
 const outboxKey = (userId) => `fields.sync.outbox.${userId}`;
+const epochKey = (userId) => `fields.sync.epoch.${userId}`;
 const lastSyncedKey = (userId) => `fields.sync.lastSynced.${userId}`;
 
 /*
@@ -94,6 +95,24 @@ function readOutbox(userId) {
   try { return JSON.parse(localStorage.getItem(outboxKey(userId)) || '[]'); } catch { return []; }
 }
 
+// The replace counter this device last saw from the server. Rows queued under an
+// older counter are dropped after a replace on another device.
+function readEpoch(userId) {
+  try {
+    const raw = localStorage.getItem(epochKey(userId));
+    if (raw === null) return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  } catch { return null; }
+}
+
+/** Stores the server's replace counter for the signed-in account. */
+export function rememberEpoch(epoch) {
+  if (!auth.signedIn || !auth.user || !Number.isFinite(Number(epoch))) return false;
+  try { localStorage.setItem(epochKey(auth.user.id), String(Math.floor(Number(epoch)))); } catch { /* private mode */ }
+  return true;
+}
+
 function rowLabel(entity, id, row = null) {
   const type = entity === 'field' ? 'field' : 'task';
   const fallback = entity === 'field' ? fieldOf(id)?.name : taskOf(id)?.title;
@@ -125,7 +144,7 @@ export function queueRow(row) {
   if (!auth.signedIn || !auth.user || !row?.id || !row?.entity) return false;
   const userId = auth.user.id;
   const rows = readOutbox(userId).filter((r) => !(r.entity === row.entity && r.id === row.id));
-  rows.push(row);
+  rows.push({ ...row, epoch: readEpoch(userId) ?? 0 });
   writeOutbox(userId, rows);
   return true;
 }
@@ -141,6 +160,17 @@ async function notifyUser(message) {
     const { toast } = await import('./ui.js');
     toast(message, { important: true });
   } catch { /* unit tests have no toast UI */ }
+}
+
+function recentConflict(entity, id, startedAt = null) {
+  return sync.lastConflicts.find((c) => c.entity === entity && c.id === id
+    && (startedAt === null || c.at >= startedAt)) || null;
+}
+
+function conflictToast(hit) {
+  if (hit?.replaced) return 'Your data was replaced on another device. The change from this device was dropped.';
+  if (hit?.deleted) return 'Another device deleted this item. The change from this device was dropped.';
+  return 'Another device changed this item. The newer version was kept.';
 }
 
 function removeOutboxRow(entity, id) {
@@ -214,16 +244,15 @@ async function finishQueued(entity, id, startedAt, { notify = true } = {}) {
     return { ok: true, queued: true, conflict: false, rejected: false };
   }
   await syncNow();
-  const conflict = sync.lastConflicts.some((c) => c.entity === entity && c.id === id && c.at >= startedAt);
+  const hit = recentConflict(entity, id, startedAt);
+  const conflict = !!hit;
   const rejected = sync.lastRejected.some((r) => r.entity === entity && r.id === id);
   if (entity === 'task' && (conflict || rejected)) {
     try { await load(); } catch { /* sync already applied the server copy where it could */ }
   }
   if (conflict || rejected) {
-    if (notify) await notifyUser(conflict
-      ? 'Another device changed this item. The newer version was kept.'
-      : 'That change was not saved. Open Settings → Sync for details.');
-    return { ok: true, queued: false, conflict, rejected };
+    if (notify) await notifyUser(conflict ? conflictToast(hit) : 'That change was not saved. Open Settings → Sync for details.');
+    return { ok: true, queued: false, conflict, rejected, replaced: !!hit?.replaced, deleted: !!hit?.deleted };
   }
   const waiting = auth.user ? readOutbox(auth.user.id).some((r) => r.entity === entity && r.id === id) : false;
   if (waiting && notify) await notifyUser(QUEUED_TOAST);
@@ -245,17 +274,16 @@ export async function queueTaskUpdate(task, patch = {}, { notifyQueued = false }
 
   const startedAt = new Date().toISOString();
   await syncNow();
-  const conflict = sync.lastConflicts.some((c) => c.entity === 'task' && c.id === task.id && c.at >= startedAt);
+  const hit = recentConflict('task', task.id, startedAt);
+  const conflict = !!hit;
   const rejected = sync.lastRejected.some((r) => r.entity === 'task' && r.id === task.id);
   if (conflict || rejected) {
     try { await load(); } catch { /* sync already applied the server copy where it could */ }
-    if (notifyQueued) await notifyUser(conflict
-      ? 'Another device changed this item. The newer version was kept.'
-      : 'That change was not saved. Open Settings → Sync for details.');
+    if (notifyQueued) await notifyUser(conflict ? conflictToast(hit) : 'That change was not saved. Open Settings → Sync for details.');
   } else if (notifyQueued && auth.user && readOutbox(auth.user.id).some((r) => r.entity === 'task' && r.id === task.id)) {
     await notifyUser(QUEUED_TOAST);
   }
-  return { ok: true, queued: sync.queued > 0, conflict, rejected };
+  return { ok: true, queued: sync.queued > 0, conflict, rejected, replaced: !!hit?.replaced, deleted: !!hit?.deleted };
 }
 
 /** Queues a new task with a local id; the server id replaces it after the push. */
@@ -491,14 +519,22 @@ async function flushOutbox(userId) {
   const conflicts = [];
   for (const c of data.conflicts || []) {
     const key = `${c.entity}:${c.id}`;
+    const queued = byKey.get(key);
     done.add(key);
     conflicts.push({
       entity: c.entity,
       id: c.id,
-      label: rowLabel(c.entity, c.id, byKey.get(key)),
+      label: rowLabel(c.entity, c.id, queued),
       winner: c.winner?.name || null,
+      replaced: !!c.replaced,
+      deleted: !c.replaced && (!c.current || c.current.deleted === true),
       at: new Date().toISOString(),
     });
+    // A local row made before a replace never reached the server. Remove it here.
+    if (c.replaced && queued && String(c.id).includes('-local-')) {
+      if (c.entity === 'field') changed = applyChanges({ fields: [{ id: c.id, deleted: true }] }) || changed;
+      else changed = applyChanges({ tasks: [{ id: c.id, deleted: true }] }) || changed;
+    }
     // The server's version wins: adopt it rather than retrying under the new rev.
     if (c.current) {
       if (c.entity === 'field') changed = applyChanges({ fields: [c.current] }) || changed;
@@ -571,6 +607,7 @@ async function runSync(userId) {
       }
       const payload = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(payload.error || 'Sync failed');
+      if (Number.isFinite(payload.epoch)) rememberEpoch(payload.epoch);
 
       if ((payload.fields?.length || 0) + (payload.tasks?.length || 0) > 0) {
         changed = applyChanges(payload) || changed;

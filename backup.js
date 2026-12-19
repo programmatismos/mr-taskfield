@@ -1,4 +1,5 @@
 import { db, getState, tx, HttpError, fieldShare, fieldEmoji } from './db.js';
+import { bumpDataEpoch } from './sync.js';
 
 /*
  * One file in, one file out.
@@ -73,6 +74,7 @@ export function importBackup(raw, userId, { replace = false } = {}) {
     if (replace) {
       // Hide every live row with tombstones first, so other devices remove them on
       // their next pull. Backup rows with the same id are then revived below.
+      bumpDataEpoch(userId);
       const gone = new Date().toISOString();
       db.prepare('UPDATE tasks SET deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE user_id = ? AND deleted_at IS NULL')
         .run(gone, gone, userId);
