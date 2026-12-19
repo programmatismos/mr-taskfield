@@ -33,7 +33,8 @@ const APP_VERSION = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'ut
 // Short label for this server run; it changes on each restart.
 const BUILD_LABEL = `${APP_VERSION}-${Math.floor(Date.now() / 1000).toString(36)}`;
 const PORT = Number(process.env.PORT || 4178);
-const HOST = '127.0.0.1';
+// Loopback by default. Set HOST=0.0.0.0 on a host that sends traffic through a proxy.
+const HOST = String(process.env.HOST || '').trim() || '127.0.0.1';
 
 /*
  * X-Forwarded-For is attacker-controlled input unless a proxy we run sets it, so
