@@ -169,12 +169,12 @@ export function openPopover(anchor, html, { align = 'right', onMount, onClose } 
 
 /* ---------- dialogs ---------- */
 
-export function openDialog({ title, sub = '', body, footer = '', wide = false, onMount, onClose }) {
+export function openDialog({ title, sub = '', body, footer = '', wide = false, className = '', onMount, onClose }) {
   const opener = document.activeElement;
   const backdrop = document.createElement('div');
   backdrop.className = 'backdrop';
   backdrop.innerHTML = `
-    <div class="dialog ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="dialog ${wide ? 'wide' : ''} ${className}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
       <div class="dialog-head">
         <div>
           <h2>${esc(title)}</h2>

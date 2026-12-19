@@ -212,7 +212,7 @@ test('owner shares a field with a viewer account and the viewer sees it read-onl
 
     // Owner removes the viewer; after reload the field is gone for the viewer.
     await ownerPage.locator('[data-viewer-remove]').click();
-    await expect(ownerPage.locator('[data-field-viewers]')).toContainText('No accounts added yet.');
+    await expect(ownerPage.locator('[data-field-viewers]')).toContainText('No account viewers yet.');
 
     await viewerPage.goto(`${server.base}/#/fields`);
     await viewerPage.reload();

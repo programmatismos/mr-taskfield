@@ -7,6 +7,7 @@ import { esc, openDialog, toast } from './ui.js';
 import { offerFieldUndo, offerFieldMixUndo, captureTasks, offerStateUndo } from './undo.js';
 
 const COLORS = ['#6d4bb8', '#0f766e', '#a8480a', '#1f5fa8', '#b3366f', '#3f6212'];
+const COLOR_NAMES = ['Purple', 'Teal', 'Rust', 'Blue', 'Magenta', 'Green'];
 const FIELD_EMOJIS = ['📋', '🚀', '🎯', '💼', '🏠', '📚', '💡', '🛠️', '📈', '🧪', '🎨', '✈️', '🧘', '💰', '📅', '📞', '🛒', '🎓', '🌱', '🔥', '⭐', '❤️', '🧠', '🗂️', '📝', '🔍', '🏗️', '🎉', '🌍', '🧹', '☕', '🐾'];
 
 export function confirmAction({ title, body, confirmLabel, danger = true, onConfirm }) {
@@ -70,8 +71,11 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
   const count = existing ? openCountIn(existing.id) : 0;
 
   const averagesBlock = existing ? `
-    <div class="field-row">
-      <label>Computed averages — read-only</label>
+    <div class="field-row field-editor-averages">
+      <div class="field-editor-head">
+        <span class="field-editor-label">Computed averages — read-only</span>
+        <span class="small muted">From ${count} open task${count === 1 ? '' : 's'}; unset values are left out.</span>
+      </div>
       <div class="averages averages-compact">
         ${[['Priority', avg.priority, 'target', false, 'priority'], ['Urgency', avg.urgency, 'zap', false, 'urgency'], ['Value', avg.value, 'dollar', false, 'value'], ['Interest', avg.interest, 'heart', false, 'interest'],
     ['Influence', avg.influence, 'speaker', false, 'influence'], ['Duration', avg.duration, 'clock', true, 'duration']].map(([label, cell, ic, isDuration, metric]) => {
@@ -84,7 +88,6 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
           </div>`;
     }).join('')}
       </div>
-      <span class="small muted">From ${count} open task${count === 1 ? '' : 's'}; unset values are left out, never counted as zero.</span>
     </div>` : '';
 
   // Built from the draft every time, so a rebuild shows what is typed now.
@@ -93,76 +96,101 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
     const share = own ? draft.priorityUrgency : priorityWeights.urgency;
     const shareUrl = shareToken ? `${location.origin}/share/${shareToken}` : '';
     const shareBlock = existing ? `
-    <div class="field-row" data-field-share-block>
-      <label>Public view link</label>
-      <span class="small muted">Anyone with this link can see this field and its tasks, read-only. They cannot change anything. Notes are not shown.</span>
+    <div class="field-row field-editor-panel" data-field-share-block>
+      <div class="field-editor-head">
+        <span class="field-editor-label">Public view link</span>
+        <span class="tag${shareToken ? ' tag-on' : ''}">${shareToken ? 'On' : 'Off'}</span>
+      </div>
+      <span class="small muted">Anyone with the link can read tasks and steps. Notes stay private.</span>
       ${shareToken ? `
-      <div class="inline" style="gap:8px">
-        <input type="text" readonly data-share-url value="${esc(shareUrl)}" aria-label="Public view link" style="flex:1;min-width:0">
-        <button type="button" class="btn btn-sm" data-share-copy>Copy link</button>
+      <div class="share-row">
+        <input type="text" readonly data-share-url value="${esc(shareUrl)}" aria-label="Public view link" title="${esc(shareUrl)}">
+        <button type="button" class="btn btn-sm" data-share-copy title="Copy link">${icon('copy', 13)} Copy</button>
         <button type="button" class="btn btn-sm btn-danger" data-share-off>Turn off</button>
       </div>` : `
       <div><button type="button" class="btn btn-sm" data-share-on>Create public view link</button></div>`}
     </div>` : '';
     const viewerBlock = existing ? (!auth.signedIn ? `
-    <div class="field-row" data-field-viewers>
-      <label>Shared with accounts</label>
+    <div class="field-row field-editor-panel" data-field-viewers>
+      <span class="field-editor-label">Account viewers</span>
       <span class="small muted">Sign in to share this field with another account as a viewer. You can add an email before they sign in.</span>
     </div>` : `
-    <div class="field-row" data-field-viewers>
-      <label>Shared with accounts (view only)</label>
-      <span class="small muted">Accounts you add can view this field and its tasks. They cannot change anything. You can add an email before that person signs in; they see the field after they sign in. Up to 5 viewers per field and 10 shared fields per account.</span>
-      ${viewers.length ? `<div class="stack" style="gap:6px">${viewers.map((v) => `
-        <div class="spread" style="gap:10px;align-items:center">
-          <span class="small" style="overflow-wrap:anywhere">${esc(v.email)}</span>
-          <button type="button" class="link-btn danger" data-viewer-remove="${esc(v.email)}">Remove</button>
-        </div>`).join('')}</div>` : '<span class="small muted">No accounts added yet.</span>'}
-      <div class="inline" style="gap:8px">
-        <input type="email" data-viewer-email placeholder="Their account email" aria-label="Account email to share with" style="flex:1;min-width:0">
+    <div class="field-row field-editor-panel" data-field-viewers>
+      <div class="field-editor-head">
+        <span class="field-editor-label">Account viewers</span>
+        <span class="small muted">${viewers.length}/5</span>
+      </div>
+      <span class="small muted">They can view tasks and steps, not notes. Pending emails start after sign-in. Limit: 5 viewers here, 10 shared fields per account.</span>
+      ${viewers.length ? `<div class="viewer-list">${viewers.map((v) => `
+        <div class="viewer-row">
+          <span class="viewer-email">${esc(v.email)}</span>
+          <button type="button" class="link-btn danger" data-viewer-remove="${esc(v.email)}" aria-label="Remove ${esc(v.email)}">Remove</button>
+        </div>`).join('')}</div>` : '<span class="small muted">No account viewers yet.</span>'}
+      <div class="viewer-add">
+        <input type="email" data-viewer-email placeholder="Email address" aria-label="Account email to share with">
         <button type="button" class="btn btn-sm" data-viewer-add>Add viewer</button>
       </div>
       <span class="small" data-viewer-msg style="color:var(--danger);${viewerMsg ? '' : 'display:none'}">${esc(viewerMsg)}</span>
     </div>`) : '';
     return `
-    <div class="field-row">
-      <label for="field-name">Name</label>
-      <input id="field-name" type="text" data-field-name value="${esc(draft.name)}" placeholder="e.g. Q1 Launch Prep" autofocus>
-    </div>
-    <div class="field-row">
-      <label>Emoji</label>
-      <div class="emoji-picker" role="group" aria-label="Field emoji">
-        <button type="button" class="emoji-opt" data-emoji="" aria-pressed="${!draft.emoji}" aria-label="No emoji" title="No emoji">None</button>
-        ${FIELD_EMOJIS.map((emoji) => `<button type="button" class="emoji-opt" data-emoji="${emoji}" aria-pressed="${draft.emoji === emoji}" aria-label="Use ${emoji}" title="Use ${emoji}">${emoji}</button>`).join('')}
+    <div class="field-editor-grid">
+      <div class="field-editor-col">
+        <div class="field-row">
+          <label for="field-name">Name</label>
+          <input id="field-name" type="text" data-field-name value="${esc(draft.name)}" placeholder="e.g. Q1 Launch Prep" autofocus>
+        </div>
+        <div class="field-row">
+          <label for="field-desc">Description</label>
+          <textarea id="field-desc" data-field-desc placeholder="Optional">${esc(draft.description)}</textarea>
+        </div>
+        <div class="field-row" data-field-priority>
+          <label>Priority mix</label>
+          <label class="priority-inherit small">
+            <input type="checkbox" data-field-inherit ${own ? '' : 'checked'}>
+            <span>Use the default mix (urgency ${priorityWeights.urgency}% \u00b7 value ${priorityWeights.value}%)</span>
+          </label>
+          <div class="priority-range">
+            <div class="spread">
+              <span class="small">Urgency <strong data-field-share>${share}%</strong></span>
+              <span class="small">Value <strong data-field-value>${100 - share}%</strong></span>
+            </div>
+            <input type="range" min="0" max="100" step="5" value="${share}" data-field-urgency ${own ? '' : 'disabled'}
+                   aria-label="Urgency share of this field's priority score">
+          </div>
+          <span class="small muted">Only tasks in this field use this mix.</span>
+        </div>
+      </div>
+      <div class="field-editor-col">
+        <div class="field-row">
+          <span class="field-editor-label">Appearance</span>
+          <details class="appearance-picker">
+            <summary>
+              <span class="appearance-preview">
+                <span class="appearance-emoji${draft.emoji ? '' : ' empty'}" data-appearance-emoji>${draft.emoji ? esc(draft.emoji) : 'No emoji'}</span>
+                <span class="appearance-swatch" data-appearance-swatch style="background:${draft.color || COLORS[0]}"></span>
+              </span>
+              <span class="small muted">Change</span>
+              <span class="appearance-chevron">${icon('chevronDown', 14)}</span>
+            </summary>
+            <div class="appearance-body">
+              <div class="emoji-picker" role="group" aria-label="Field emoji">
+                <button type="button" class="emoji-opt" data-emoji="" aria-pressed="${!draft.emoji}" aria-label="No emoji" title="No emoji">None</button>
+                ${FIELD_EMOJIS.map((emoji) => `<button type="button" class="emoji-opt" data-emoji="${emoji}" aria-pressed="${draft.emoji === emoji}" aria-label="Use ${emoji}" title="Use ${emoji}">${emoji}</button>`).join('')}
+              </div>
+              <div class="appearance-colour">
+                <span class="small muted">Colour</span>
+                <div class="inline" data-color-row>
+                  ${COLORS.map((c, i) => `<button type="button" class="colour-opt" data-color="${c}" aria-pressed="${draft.color === c}" aria-label="${COLOR_NAMES[i]} colour" title="${COLOR_NAMES[i]}">
+                    <span class="swatch" style="background:${c}"></span></button>`).join('')}
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+        ${shareBlock}
+        ${viewerBlock}
       </div>
     </div>
-    <div class="field-row">
-      <label for="field-desc">Description</label>
-      <textarea id="field-desc" data-field-desc placeholder="Optional">${esc(draft.description)}</textarea>
-    </div>
-    <div class="field-row">
-      <label>Colour</label>
-      <div class="inline" data-color-row>
-        ${COLORS.map((c) => `<button type="button" class="row-icon-btn" data-color="${c}" aria-pressed="${draft.color === c}"
-          style="border:2px solid ${draft.color === c ? 'var(--text)' : 'transparent'};width:30px;height:30px">
-          <span class="swatch" style="width:16px;height:16px;background:${c}"></span></button>`).join('')}
-      </div>
-    </div>
-    <div class="field-row" data-field-priority>
-      <label>Priority mix</label>
-      <label class="small" style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-        <input type="checkbox" data-field-inherit ${own ? '' : 'checked'}>
-        Use the default mix (urgency ${priorityWeights.urgency}% \u00b7 value ${priorityWeights.value}%)
-      </label>
-      <div class="spread" style="margin-bottom:4px">
-        <span class="small">Urgency <strong data-field-share>${share}%</strong></span>
-        <span class="small">Value <strong data-field-value>${100 - share}%</strong></span>
-      </div>
-      <input type="range" min="0" max="100" step="5" value="${share}" data-field-urgency ${own ? '' : 'disabled'}
-             aria-label="Urgency share of this field's priority score" style="width:100%">
-      <span class="small muted">Only tasks in this field use this mix.</span>
-    </div>
-    ${shareBlock}
-    ${viewerBlock}
     ${averagesBlock}`;
   };
 
@@ -175,7 +203,8 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
 
   const dialog = openDialog({
     title: existing ? 'Edit field' : 'New field',
-    sub: existing ? 'Name, emoji, description and colour. The five averages are computed, never typed.' : 'A field is a place for tasks. Nothing else is created yet.',
+    sub: existing ? 'Details, appearance, sharing and priority.' : 'A field is a place for tasks.',
+    className: 'field-editor-dialog',
     body: `<div id="field-editor-body">${formBody()}</div>`,
     footer: `
       ${existing ? `<button class="btn btn-danger btn-sm" data-field-delete>${icon('trash', 13)} Delete field</button>` : ''}
@@ -192,6 +221,23 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
         const range = root.querySelector('[data-field-urgency]');
         root.querySelector('[data-field-share]').textContent = `${range.value}%`;
         root.querySelector('[data-field-value]').textContent = `${100 - Number(range.value)}%`;
+      };
+
+      // Update the picker in place so the open panel stays open.
+      const paintAppearance = (root) => {
+        root.querySelectorAll('[data-emoji]').forEach((btn) => {
+          btn.setAttribute('aria-pressed', String((btn.dataset.emoji || null) === draft.emoji));
+        });
+        const preview = root.querySelector('[data-appearance-emoji]');
+        if (preview) {
+          preview.textContent = draft.emoji || 'No emoji';
+          preview.classList.toggle('empty', !draft.emoji);
+        }
+        root.querySelectorAll('[data-color]').forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.color === draft.color));
+        });
+        const swatch = root.querySelector('[data-appearance-swatch]');
+        if (swatch) swatch.style.background = draft.color || COLORS[0];
       };
 
       const syncSave = () => { save.disabled = !draft.name.trim(); };
@@ -289,16 +335,13 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
         const emoji = ev.target.closest('[data-emoji]');
         if (emoji) {
           draft.emoji = emoji.dataset.emoji || null;
-          body.innerHTML = formBody();
-          syncSave();
+          paintAppearance(body);
           return;
         }
         const colour = ev.target.closest('[data-color]');
         if (!colour) return;
         draft.color = colour.dataset.color;
-        // Rebuild from the draft, so the name and description stay as typed.
-        body.innerHTML = formBody();
-        syncSave();
+        paintAppearance(body);
       });
 
       save.addEventListener('click', async () => {

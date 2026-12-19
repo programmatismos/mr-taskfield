@@ -66,6 +66,92 @@ async function startServer() {
   };
 }
 
+test('Field editor keeps appearance options compact and saves changes', async ({ browser }) => {
+  const server = await startServer();
+  try {
+    const res = await fetch(`${server.base}/api/fields`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Compact field' }),
+    });
+    const state = await res.json();
+    const field = state.fields.find((f) => f.name === 'Compact field');
+
+    const page = await browser.newPage();
+    await page.goto(`${server.base}/#/field/${field.id}`);
+    await page.getByRole('button', { name: 'Edit field' }).click();
+
+    // Emoji and colour options stay folded away until the summary is clicked.
+    await expect(page.locator('[data-emoji]').first()).toBeHidden();
+    await page.locator('.appearance-picker summary').click();
+    await expect(page.locator('[data-emoji="🚀"]')).toBeVisible();
+    await page.locator('[data-emoji="🚀"]').click();
+    await page.locator('[data-color="#0f766e"]').click();
+
+    // The summary shows the choice at once and the panel stays open.
+    await expect(page.locator('[data-appearance-emoji]')).toHaveText('🚀');
+    await expect(page.locator('[data-emoji="🚀"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('[data-color="#0f766e"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('[data-emoji="🚀"]')).toBeVisible();
+    await expect(page.locator('.appearance-picker')).toHaveAttribute('open', '');
+
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await expect(page.locator('.field-editor-dialog')).toHaveCount(0);
+    const saved = await (await fetch(`${server.base}/api/state`)).json();
+    const updated = saved.fields.find((f) => f.id === field.id);
+    expect(updated.emoji).toBe('🚀');
+    expect(updated.color).toBe('#0f766e');
+    await page.close();
+  } finally {
+    await server.stop();
+  }
+});
+
+test('Field editor footer stays below the form on a short screen', async ({ browser }) => {
+  const server = await startServer();
+  try {
+    const res = await fetch(`${server.base}/api/fields`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Short screen field' }),
+    });
+    const state = await res.json();
+    const field = state.fields.find((f) => f.name === 'Short screen field');
+
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    await page.goto(`${server.base}/#/field/${field.id}`);
+    await page.getByRole('button', { name: 'Edit field' }).click();
+    await page.locator('.appearance-picker summary').click();
+
+    // The form scrolls inside the dialog, so the footer never covers the averages strip.
+    const layout = await page.evaluate(() => {
+      const dialog = document.querySelector('.field-editor-dialog');
+      const body = dialog.querySelector('.dialog-body');
+      const foot = dialog.querySelector('.dialog-foot');
+      const b = body.getBoundingClientRect();
+      const f = foot.getBoundingClientRect();
+      return {
+        dialogScrolls: dialog.scrollHeight > dialog.clientHeight + 1,
+        bodyScrolls: body.scrollHeight > body.clientHeight + 1,
+        bodyBottom: b.bottom,
+        footTop: f.top,
+      };
+    });
+    expect(layout.dialogScrolls).toBe(false);
+    expect(layout.bodyScrolls).toBe(true);
+    expect(layout.bodyBottom).toBeLessThanOrEqual(layout.footTop + 1);
+
+    // Scrolling the form to the end brings the averages fully above the footer.
+    await page.locator('.field-editor-averages').scrollIntoViewIfNeeded();
+    const averages = await page.locator('.field-editor-averages').boundingBox();
+    const foot = await page.locator('.dialog-foot').boundingBox();
+    expect(averages.y + averages.height).toBeLessThanOrEqual(foot.y + 1);
+    await page.close();
+  } finally {
+    await server.stop();
+  }
+});
+
 test('Edit field creates a read-only public link, and Turn off closes it', async ({ browser }) => {
   const server = await startServer();
   try {
