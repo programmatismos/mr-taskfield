@@ -346,6 +346,16 @@ export const accountApi = {
     if (!res.ok) throw new Error(data.error || 'Could not send the licence key');
     return data;
   },
+  deleteAccount: async (confirmEmail) => {
+    const res = await fetch('/api/account', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirmEmail }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not delete the account');
+    return data;
+  },
   // Signing out every other device keeps this one: the seat escape hatch.
   revokeOtherDevices: async () => {
     const res = await fetch('/api/auth/devices', { method: 'DELETE' });

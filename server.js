@@ -16,7 +16,7 @@ import {
 } from './auth.js';
 import { pullChanges, pushChanges, requireDevice, acknowledgeDeviceCursor, storedCursor } from './sync.js';
 import {
-  accountSnapshot, setDisplayName, activateLicense, deactivateLicense,
+  accountSnapshot, setDisplayName, activateLicense, deactivateLicense, deleteAccount,
   readPreferences, setPriorityUrgency,
 } from './account.js';
 import { keysSnapshot, addKey, removeKey, setPrimaryKey, setKeyModel, checkKey } from './keys.js';
@@ -527,6 +527,16 @@ const routes = [
     setDisplayName(actor.userId, body.displayName);
     return send(res, 200, accountSnapshot(actor.userId));
   }],
+  // Self-serve delete: session only, email typed back, then every owned row goes.
+  ['DELETE', /^\/api\/account$/, async (req, res, _params, actor) => {
+    if (actor.local || actor.agent) throw new HttpError(401, 'Sign in first');
+    const body = await readBody(req);
+    deleteAccount(actor.userId, body.confirmEmail);
+    const removed = await clearClientErrorsFor(actor.userId);
+    appendCookie(req, res, COOKIE_SESSION, '', 0);
+    appendCookie(req, res, COOKIE_DEVICE, '', 0);
+    return send(res, 200, { ok: true, removedErrors: removed });
+  }],
   // A licence that ends — deactivated, replaced by a smaller key — takes effect on the
   // devices in the same commit, and the answer names the ones it signed out.
   ['POST', /^\/api\/account\/license$/, async (req, res, _params, actor) => {
@@ -648,22 +658,7 @@ const routes = [
   // Clear only the caller's entries; other accounts keep theirs.
   ['DELETE', /^\/api\/client-errors$/, async (req, res) => {
     const userId = currentActor(req).userId;
-    let removed = 0;
-    try {
-      const text = await fs.readFile(CLIENT_ERROR_LOG, 'utf8');
-      const keep = [];
-      for (const line of text.split('\n')) {
-        if (!line) continue;
-        try {
-          if (JSON.parse(line).userId === userId) { removed++; continue; }
-        } catch { /* keep lines the log cannot parse */ }
-        keep.push(line);
-      }
-      const tmp = CLIENT_ERROR_LOG + '.tmp';
-      await fs.writeFile(tmp, keep.length ? keep.join('\n') + '\n' : '');
-      await fs.rename(tmp, CLIENT_ERROR_LOG);
-    } catch { /* no file means nothing to clear */ }
-    return send(res, 200, { ok: true, removed });
+    return send(res, 200, { ok: true, removed: await clearClientErrorsFor(userId) });
   }],
 
   // One JSON file out and back in; see backup.js for what it holds.
@@ -847,6 +842,25 @@ const routes = [
     return send(res, 200, agentOverview());
   }],
 ];
+
+async function clearClientErrorsFor(userId) {
+  let removed = 0;
+  try {
+    const text = await fs.readFile(CLIENT_ERROR_LOG, 'utf8');
+    const keep = [];
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      try {
+        if (JSON.parse(line).userId === userId) { removed++; continue; }
+      } catch { /* keep lines the log cannot parse */ }
+      keep.push(line);
+    }
+    const tmp = CLIENT_ERROR_LOG + '.tmp';
+    await fs.writeFile(tmp, keep.length ? keep.join('\n') + '\n' : '');
+    await fs.rename(tmp, CLIENT_ERROR_LOG);
+  } catch { /* no file means nothing to clear */ }
+  return removed;
+}
 
 async function serveStatic(req, res, pathname) {
   let decoded;

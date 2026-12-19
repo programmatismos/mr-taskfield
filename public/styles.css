@@ -812,3 +812,24 @@ textarea { resize: vertical; min-height: 68px; }
 .timeline-dot-plain { cursor: default; }
 .timeline-dot-plain:hover, .timeline-dot-plain:focus-visible { outline: none; }
 .timeline-undated .timeline-group-dot { background: var(--muted); box-shadow: 0 0 0 1px var(--muted); }
+
+/* Settings legal links and the static legal/support pages */
+.settings-legal {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  max-width: 660px; margin-top: 18px; padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.settings-legal a { color: var(--primary); text-decoration: none; }
+.settings-legal a:hover { text-decoration: underline; }
+.legal-shell { max-width: 760px; margin: 0 auto; padding: 30px 22px 56px; }
+.legal-nav { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 26px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.legal-nav a { color: var(--muted); text-decoration: none; }
+.legal-nav a:first-child { color: var(--text); font-weight: 600; margin-right: auto; }
+.legal-nav a:hover { color: var(--text); }
+.legal-nav a[aria-current="page"] { color: var(--text); font-weight: 600; }
+.legal-shell h1 { margin: 0 0 4px; font-size: 26px; }
+.legal-shell h2 { margin: 26px 0 8px; font-size: 16px; }
+.legal-shell p, .legal-shell li { max-width: 68ch; }
+.legal-shell ul { padding-left: 20px; margin: 8px 0; }
+.legal-shell li { margin: 5px 0; }
+.legal-shell a { color: var(--primary); }

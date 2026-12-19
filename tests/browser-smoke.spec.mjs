@@ -276,3 +276,38 @@ test('sign-in, sync notices, error state and the admin Action log', async ({ pag
     expect(overflowX, `the page has no horizontal overflow at ${width}px`).toBe(false);
   }
 });
+
+test('Settings shows legal links and the delete-account flow signs out', async ({ page }) => {
+  const fresh = await startServer();
+  const email = 'delete-ui@example.com';
+  try {
+    const devLink = await devLinkFor(fresh.base, email);
+    await page.goto(devLink);
+    await page.goto(`${fresh.base}/#/settings?tab=profile`);
+
+    const legal = page.locator('.settings-legal');
+    await expect(legal.locator('a')).toHaveText(['Privacy policy', 'Terms', 'Refund rule', 'Support']);
+    await expect(legal.locator('a[href="/privacy"]')).toBeVisible();
+    await expect(legal.locator('a[href="/support"]')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Delete account…' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delete your account?' });
+    await expect(dialog).toBeVisible();
+    const confirm = dialog.getByRole('button', { name: 'Delete my account' });
+    await expect(confirm).toBeDisabled();
+    await dialog.locator('#delete-account-email').fill(email);
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Delete account…' })).toHaveCount(0);
+    await expect(page.locator('#toast')).toHaveText('Account deleted. You are now in local mode.');
+    await expect.poll(async () => page.evaluate(async () => {
+      const res = await fetch('/api/auth/me');
+      const me = await res.json();
+      return me.signedIn === false && me.local === true;
+    })).toBe(true);
+  } finally {
+    await fresh.stop();
+  }
+});

@@ -495,6 +495,10 @@ function profilePanel() {
           <div class="spread" style="margin-top:10px">
             <span class="small muted">Member since ${esc(shortDate(p.createdAt))} · ${account.usage?.tasks ?? 0} tasks in ${account.usage?.fields ?? 0} fields</span>
             <button class="btn btn-sm" data-action="sign-out">Sign out</button>
+          </div>
+          <div class="spread" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);gap:10px">
+            <span class="small muted">Delete your account and its tasks, notes and AI keys. This cannot be undone.</span>
+            <button class="btn btn-sm btn-danger" data-action="delete-account">Delete account…</button>
           </div>`);
 }
 
@@ -947,6 +951,15 @@ function settingsHtml(tab = 'profile') {
       ${reissueBannerHtml(account.loaded ? account.reissueNotice : null)}
       ${tabs}
       ${(panels[tab] || panels.profile)()}
+      <div class="settings-legal small muted">
+        <a href="/privacy">Privacy policy</a>
+        <span aria-hidden="true">·</span>
+        <a href="/terms">Terms</a>
+        <span aria-hidden="true">·</span>
+        <a href="/refunds">Refund rule</a>
+        <span aria-hidden="true">·</span>
+        <a href="/support">Support</a>
+      </div>
     </div>
   </main>`;
 }
@@ -1173,6 +1186,60 @@ document.addEventListener('click', async (ev) => {
         toast(err.message, { important: true });
       }
       break;
+    case 'delete-account': {
+      const email = account.profile?.email || auth.user?.email || '';
+      if (!email) break;
+      openDialog({
+        title: 'Delete your account?',
+        body: `
+          <p class="small" style="margin:0">This permanently deletes your account and its fields, tasks, steps, notes, links, saved AI keys, agent tokens and devices. Every device is signed out. This cannot be undone.</p>
+          <p class="small muted" style="margin:0">Orders and payment records are kept for tax and accounting. <a href="/privacy">Privacy policy</a></p>
+          <label class="small" for="delete-account-email">Type <b>${esc(email)}</b> to confirm</label>
+          <input id="delete-account-email" type="email" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus placeholder="${esc(email)}">
+          <p class="small warn" data-delete-error hidden></p>`,
+        footer: `<span class="grow"></span>
+          <button class="btn" data-dialog-close>Cancel</button>
+          <button class="btn btn-danger" data-delete-confirm disabled>Delete my account</button>`,
+        onMount(el, close) {
+          const input = el.querySelector('#delete-account-email');
+          const button = el.querySelector('[data-delete-confirm]');
+          const error = el.querySelector('[data-delete-error]');
+          const matches = () => input.value.trim().toLowerCase() === email.trim().toLowerCase();
+          input.addEventListener('input', () => { button.disabled = !matches(); });
+          button.addEventListener('click', async () => {
+            if (!matches()) return;
+            button.disabled = true;
+            error.hidden = true;
+            try {
+              await accountApi.deleteAccount(input.value.trim());
+              close('confirm');
+              await loadAuth();
+              clearSyncNotices();
+              accountApi.reset();
+              keysApi.reset();
+              agentTokensApi.reset();
+              clientErrors.items = [];
+              clientErrors.loaded = false;
+              tokensError = null;
+              newToken = null;
+              newTokenCopied = false;
+              accountError = null;
+              keysError = null;
+              errorsError = null;
+              await load();
+              view.selected.clear();
+              render();
+              toast('Account deleted. You are now in local mode.');
+            } catch (err) {
+              button.disabled = false;
+              error.hidden = false;
+              error.textContent = err.message;
+            }
+          });
+        },
+      });
+      break;
+    }
     case 'sign-out':
       try {
         await authApi.signOut();

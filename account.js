@@ -348,6 +348,44 @@ export function deactivateLicense(userId) {
   return true;
 }
 
+/*
+ * Deletes the signed-in account and all rows it owns. Admin order, licence and
+ * action records are kept for accounting and tax; they hold the customer email
+ * but no tasks, notes or AI keys. The caller clears cookies after this commits.
+ */
+export function deleteAccount(userId, confirmEmail) {
+  ensureProfileColumn();
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  if (!user) throw new HttpError(404, 'No such account');
+  if (String(confirmEmail ?? '').trim().toLowerCase() !== user.email.toLowerCase()) {
+    throw new HttpError(400, 'Type your account email to confirm');
+  }
+
+  const taskIds = 'SELECT id FROM tasks WHERE user_id = ?';
+  const hasTable = (name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+
+  tx(() => {
+    db.prepare(`DELETE FROM task_dependencies WHERE task_id IN (${taskIds}) OR depends_on_task_id IN (${taskIds})`).run(userId, userId);
+    db.prepare(`DELETE FROM task_notes WHERE task_id IN (${taskIds})`).run(userId);
+    db.prepare(`DELETE FROM task_steps WHERE task_id IN (${taskIds})`).run(userId);
+    db.prepare('DELETE FROM tasks WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM fields WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM sync_changes WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM sync_row_devices WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM provider_keys WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM user_prefs WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM local_adoption WHERE user_id = ?').run(userId);
+    if (hasTable('licence_recovery_keys')) db.prepare('DELETE FROM licence_recovery_keys WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM licenses WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM agent_tokens WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM login_tokens WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM devices WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  });
+  return { email: user.email };
+}
+
 function publicDevice(d) {
   return {
     id: d.id, name: d.name, cursor: d.cursor,
