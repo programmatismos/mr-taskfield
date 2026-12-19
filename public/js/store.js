@@ -187,7 +187,6 @@ function sharedRows(shared) {
     fields: (shared?.fields || []).map(fieldRow),
     tasks: (shared?.tasks || []).map(taskRow),
     steps: (shared?.steps || []).map((s) => stepRow(s)),
-    notes: (shared?.notes || []).map((n) => noteRow(n)),
   };
 }
 
@@ -201,14 +200,13 @@ export function applyShared(shared) {
     fields: store.fields.filter((f) => f.readOnly),
     tasks: store.tasks.filter((t) => oldTaskIds.has(t.id)),
     steps: store.steps.filter((s) => oldTaskIds.has(s.taskId)),
-    notes: store.notes.filter((n) => oldTaskIds.has(n.taskId)),
   };
   const same = JSON.stringify(before) === JSON.stringify(next);
   store.fields = [...store.fields.filter((f) => !f.readOnly), ...next.fields];
   store.tasks = [...store.tasks.filter((t) => !oldTaskIds.has(t.id)), ...next.tasks];
   store.steps = [...store.steps.filter((s) => !oldTaskIds.has(s.taskId)), ...next.steps];
   store.deps = store.deps.filter((d) => !oldTaskIds.has(d.taskId));
-  store.notes = [...store.notes.filter((n) => !oldTaskIds.has(n.taskId)), ...next.notes];
+  store.notes = store.notes.filter((n) => !oldTaskIds.has(n.taskId));
   index();
   return !same;
 }
@@ -225,7 +223,7 @@ export function apply(payload) {
   store.tasks = [...payload.tasks.map(taskRow), ...shared.tasks];
   store.steps = [...payload.steps.map((s) => stepRow(s)), ...shared.steps];
   store.deps = [...payload.deps];
-  store.notes = [...payload.notes.map((n) => noteRow(n)), ...shared.notes];
+  store.notes = payload.notes.map((n) => noteRow(n));
   index();
 }
 

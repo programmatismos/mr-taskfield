@@ -231,7 +231,7 @@ function withBuild(state) {
 // One state shape for every state response: own rows, account preferences when
 // signed in, and the read-only fields shared with this account. The client can
 // then replace its whole copy instead of keeping old shared rows.
-const EMPTY_SHARED = { fields: [], tasks: [], steps: [], notes: [] };
+const EMPTY_SHARED = { fields: [], tasks: [], steps: [] };
 function stateFor(actor) {
   const prefs = actor && !actor.local ? readPreferences(actor.userId) : {};
   return withBuild({

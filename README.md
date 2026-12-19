@@ -46,8 +46,8 @@ Open a field and click **Edit field** to share it in two ways:
   not shown. Turn it off to close the link; the next link is a new token.
 - **Shared with accounts (view only)** adds an email address. That account sees
   the field and its tasks in the app with a **View only** mark and can read
-  tasks, steps and notes. It cannot edit, complete or delete anything in the
-  field, and its writes are refused by the server. You can add an email before
+  tasks and steps. Notes stay private to the owner. It cannot edit, complete or
+  delete anything in the field, and its writes are refused by the server. You can add an email before
   that person has signed in; they see the field after they sign in. A field
   holds up to 5 viewers, and an account can view up to 10 shared fields. The
   owner must be signed in.

@@ -354,7 +354,6 @@ export function selectionBarHtml(view) {
 function sharedTaskCardHtml(task) {
   const done = !!task.completedAt;
   const steps = stepsOf(task.id);
-  const notes = notesOf(task.id);
   const prio = priorityScore(task);
   const due = task.dueAt ? formatDate(task.dueAt) : '';
   const every = Number(task.repeatInterval) || 1;
@@ -377,10 +376,6 @@ function sharedTaskCardHtml(task) {
     ${steps.length ? `<ul class="small" style="list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:5px">
       ${steps.map((s) => `<li style="display:flex;gap:8px;${s.done ? 'color:var(--muted);text-decoration:line-through' : ''}"><span aria-hidden="true">${s.done ? '\u2713' : '\u25cb'}</span><span>${esc(s.title)}</span>${s.estimatedMinutes ? `<span class="muted" style="margin-left:auto">${esc(s.estimatedMinutes)} min</span>` : ''}</li>`).join('')}
     </ul>` : ''}
-    ${notes.length ? `<div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
-      <span class="small muted">Notes</span>
-      ${notes.map((n) => `<p class="small" style="margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere">${esc(n.body)}</p>`).join('')}
-    </div>` : ''}
   </article>`;
 }
 

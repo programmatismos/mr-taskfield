@@ -194,13 +194,13 @@ test('a field shared with an account is read-only for the viewer and stays priva
   assert.ok(!('shareToken' in sharedField));
   assert.deepEqual(viewerState.shared.tasks.map((x) => x.title), ['Shared task']);
   assert.ok(viewerState.shared.steps.some((s) => s.title === 'Shared step'));
-  assert.ok(viewerState.shared.notes.some((n) => n.body === 'A note on the shared task'));
-  // Shared rows carry only what the read-only field page shows.
+  // Shared rows carry only what the read-only field page shows; notes stay private.
   assert.deepEqual(Object.keys(sharedField).sort(), ['color', 'description', 'emoji', 'id', 'name', 'priorityUrgency', 'readOnly', 'sharedBy']);
   assert.deepEqual(Object.keys(viewerState.shared.tasks[0]).sort(), ['completedAt', 'description', 'dueAt', 'fieldId', 'id', 'repeatFrequency', 'repeatInterval', 'title', 'urgency', 'value']);
   assert.deepEqual(Object.keys(viewerState.shared.steps[0]).sort(), ['done', 'estimatedMinutes', 'id', 'taskId', 'title']);
-  assert.deepEqual(Object.keys(viewerState.shared.notes[0]).sort(), ['body', 'id', 'taskId']);
+  assert.deepEqual(Object.keys(viewerState.shared).sort(), ['fields', 'steps', 'tasks']);
   assert.ok(!('deps' in viewerState.shared));
+  assert.ok(!JSON.stringify(viewerState).includes('A note on the shared task'), 'notes stay private');
   for (const hidden of ['interest', 'influence', 'duration', 'durationSource', 'goalHorizon', 'reminderMode', 'reminderAt', 'remindedAt', 'seriesId', 'skippedAt', 'resumeDueAt', 'createdAt', 'updatedAt', 'rev']) {
     assert.ok(!(hidden in viewerState.shared.tasks[0]), `shared task omits ${hidden}`);
   }

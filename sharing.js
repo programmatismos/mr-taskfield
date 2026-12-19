@@ -116,10 +116,10 @@ const placeholders = (n) => new Array(n).fill('?').join(',');
 
 /**
  * The read-only state fragment for fields shared with this account: the field,
- * its live tasks, their steps and notes. Tokens and owner data stay out.
+ * its live tasks and their steps. Notes, tokens and owner data stay out.
  */
 export function shareStateFor(userId) {
-  const empty = { fields: [], tasks: [], steps: [], notes: [] };
+  const empty = { fields: [], tasks: [], steps: [] };
   if (!userId) return empty;
   const account = db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
   if (!account) return empty;
@@ -144,16 +144,12 @@ export function shareStateFor(userId) {
     ORDER BY t.created_at, t.rowid`).all(...ids).map(sharedTask);
 
   const taskIds = tasks.map((t) => t.id);
-  if (!taskIds.length) return { fields, tasks: [], steps: [], notes: [] };
+  if (!taskIds.length) return { fields, tasks: [], steps: [] };
   const taskMarks = placeholders(taskIds.length);
   const steps = db.prepare(`SELECT * FROM task_steps WHERE task_id IN (${taskMarks})
     ORDER BY position, rowid`).all(...taskIds).map((s) => ({
     id: s.id, taskId: s.task_id, title: s.title,
     estimatedMinutes: s.estimated_minutes, done: !!s.done,
   }));
-  const notes = db.prepare(`SELECT * FROM task_notes WHERE task_id IN (${taskMarks})
-    ORDER BY created_at DESC, rowid DESC`).all(...taskIds).map((n) => ({
-    id: n.id, taskId: n.task_id, body: n.body,
-  }));
-  return { fields, tasks, steps, notes };
+  return { fields, tasks, steps };
 }

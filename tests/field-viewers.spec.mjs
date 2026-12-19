@@ -173,7 +173,7 @@ test('owner shares a field with a viewer account and the viewer sees it read-onl
     await expect(viewerPage.getByText('Visible task')).toBeVisible();
     await expect(viewerPage.getByText('Read this only')).toBeVisible();
     await expect(viewerPage.getByText('Step one')).toBeVisible();
-    await expect(viewerPage.getByText('Note for the viewer')).toBeVisible();
+    await expect(viewerPage.getByText('Note for the viewer')).toHaveCount(0);
     await expect(viewerPage.getByRole('button', { name: 'Edit field' })).toHaveCount(0);
     await expect(viewerPage.getByRole('button', { name: 'New task' })).toHaveCount(0);
     await expect(viewerPage.locator('[data-action="toggle-complete"], [data-action="open-task"], [data-action="row-menu"]')).toHaveCount(0);
