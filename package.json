@@ -10,6 +10,7 @@
     "test": "node --test \"tests/*.test.mjs\"",
     "test:browser": "playwright test --config playwright.config.mjs",
     "release:check": "npm test && npm run test:browser",
+    "restore:drill": "node scripts/restore-drill.mjs",
     "dev": "node --watch server.js",
     "hatchet:worker": "node hatchet-worker.js",
     "hatchet:smoke": "node freebuff-hatchet-smoke.js",
