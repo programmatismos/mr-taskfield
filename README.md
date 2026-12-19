@@ -32,7 +32,29 @@ To deploy on a small Linux server with HTTPS, systemd and SQLite backups, read
 [DEPLOYING.md](DEPLOYING.md). When you host behind an HTTPS proxy, set
 `PUBLIC_URL` to your public HTTPS address and set `RESEND_API_KEY` and
 `MAIL_FROM` so sign-in links are sent by email. Set `SUPPORT_EMAIL` to the
-private inbox shown on the Support, Privacy, Terms and Refund pages.
+private inbox shown on the Support, Privacy, Terms, Refund and Buy pages.
+For public launch, also set `SELLER_NAME` and `SELLER_ADDRESS` (the seller
+shown on those pages) and `REFUND_DAYS` (the refund window in days, default 14).
+If the seller details are not set, the pages say so and the startup log warns.
+
+## Share a field
+
+Open a field and click **Edit field** to share it in two ways:
+
+- **Public view link** creates a read-only page at `/share/<token>`. Anyone
+  with the link can see the field and its tasks, steps and due dates. Notes are
+  not shown. Turn it off to close the link; the next link is a new token.
+- **Shared with accounts (view only)** adds an email address. That account sees
+  the field and its tasks in the app with a **View only** mark and can read
+  tasks, steps and notes. It cannot edit, complete or delete anything in the
+  field, and its writes are refused by the server. You can add an email before
+  that person has signed in; they see the field after they sign in. A field
+  holds up to 5 viewers, and an account can view up to 10 shared fields. The
+  owner must be signed in.
+
+Shared fields stay out of the viewer's All tasks, Timeline, Graph and
+Reminders views. Deleting the field or replacing data clears its public link
+and account viewers.
 
 ## Health check
 
@@ -48,6 +70,23 @@ the server is up but the database check failed. Look for
 
 The response has `Cache-Control: no-store`. Point your monitoring tool at
 `https://<your-server-address>/health` and alert when the status is not `200`.
+If you run the optional `PUBLIC_PORT` public edge for a tunnel, that edge also
+answers `GET /health`, so the tunnel address works for the checker. It also
+serves read-only share links (`/share/<token>`), the public field API
+(`/api/public/fields/<token>`) and the static files that page needs, so share
+links work through the tunnel. Other app pages and private API paths still get
+a `404` on that edge.
+
+## Operator alerts
+
+Set `ALERT_WEBHOOK_URL` to a Slack incoming webhook, or to any URL that accepts
+a JSON body with a `text` field. The server then sends one line as an alert when
+a checkout fails, the checkout limit is hit, a Polar webhook fails, or a licence
+email fails (including expiry reminders). Each line starts with `[buy]`,
+`[payments]` or `[email]`. At most 20 alerts go out in one minute. Without the
+variable, these lines go to the server log only. The offsite backup job in
+[DEPLOYING.md](DEPLOYING.md) also uses `ALERT_WEBHOOK_URL` and sends a `[backup]`
+alert when a copy fails.
 
 ## Run the desktop app
 

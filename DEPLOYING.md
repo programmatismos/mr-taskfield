@@ -20,7 +20,7 @@ Log in to the server as a user with `sudo` rights. Install the tools you need:
 
 ```bash
 sudo apt update
-sudo apt install -y curl ca-certificates gnupg sqlite3 ufw rsync \
+sudo apt install -y curl ca-certificates gnupg sqlite3 ufw rsync rclone \
   debian-keyring debian-archive-keyring apt-transport-https
 ```
 
@@ -125,13 +125,21 @@ CHECKOUT_URL=https://tasks.example.com/buy
 RESEND_API_KEY=re_...
 MAIL_FROM=Mr. TaskField <licences@example.com>
 
-# Support inbox shown on the Support, Privacy, Terms and Refund pages
+# Public legal and support details shown on the Support, Privacy, Terms,
+# Refund and Buy pages
 SUPPORT_EMAIL=support@example.com
+SELLER_NAME=Your business or your full name
+SELLER_ADDRESS=Street, city, postal code, country
+# Refund window in days (default 14)
+REFUND_DAYS=14
 
 # Optional
 ADMIN_ACTION_LOG_LIMIT=200
 ADMIN_ACTION_RETENTION_DAYS=180
 EXPIRY_REMINDER_DAYS=7
+
+# Optional alerts: Slack incoming webhook or any URL that takes JSON { "text": "..." }
+# ALERT_WEBHOOK_URL=https://hooks.slack.com/services/...
 ```
 
 Make long random values with:
@@ -146,11 +154,20 @@ Keep `LICENSE_SECRET` and `KEY_ENCRYPTION_SECRET` safe. If you change
 
 Set `PUBLIC_URL` to your public HTTPS address. Sign-in links use this address.
 If `PUBLIC_URL` is missing or not HTTPS, hosted sign-in is off.
-Set `SUPPORT_EMAIL` to a private inbox you check. The Support, Privacy, Terms
-and Refund pages show it as a `mailto:` link. If it is empty or invalid, those
-pages say the support email is not set on this server.
+Set `SUPPORT_EMAIL` to a private inbox someone watches. The Support, Privacy,
+Terms, Refund and Buy pages show it as a `mailto:` link. If it is empty or
+invalid, those pages say the support email is not set on this server.
+Set `SELLER_NAME` and `SELLER_ADDRESS` to the real seller name and business
+address (or your own name and address if you sell as an individual). They
+appear on the same pages. If either is missing, those pages say the seller
+name and address are not set on this server.
+Set `REFUND_DAYS` to the refund window you offer, in days. The default is 14.
+It appears as a `{{REFUND_DAYS}}` day window in the refund rule, terms and Buy
+page.
 Set `TRUST_PROXY=1` because Caddy is one proxy hop in front of the app. Leave
 `AUTH_DEV` unset. Leave `POLAR_SERVER` unset to use live Polar payments.
+Set `ALERT_WEBHOOK_URL` to get an alert when a checkout, a Polar webhook or a
+licence email fails. The server log still gets the same line.
 
 Protect the environment file so other users cannot read the secrets:
 
@@ -338,27 +355,132 @@ sudo journalctl -u mr-taskfield-backup.service -n 20 --no-pager
 sudo ls -l /var/backups/mr-taskfield
 ```
 
-Copy the backup folder to another machine or object storage every day. A backup
-on the same disk is lost if the server or disk fails. Encrypt offsite backups
-because they hold customer emails, orders and licences.
+### Copy backups offsite
 
-For example, with `rclone`:
+A backup on the same disk is lost if the server or disk fails. Copy the files
+to another machine or to object storage every day. The job uses `rclone`, which
+works with S3, Backblaze B2, Google Drive, SSH and many other targets. Encrypt
+offsite backups because they hold customer emails, orders and licences.
+
+Configure an rclone remote in `/etc/mr-taskfield/rclone.conf`. Run
+`rclone config` to add your storage provider. Then add a second remote of type
+`crypt` that wraps your storage remote, so rclone encrypts every file before it
+leaves the server. Set `OFFSITE_REMOTE` to that encrypted remote and a folder,
+for example `crypt:mr-taskfield-backups`.
 
 ```bash
-rclone copy /var/backups/mr-taskfield remote:mr-taskfield-backups
+sudo install -m 640 -o root -g mr-taskfield /dev/null /etc/mr-taskfield/rclone.conf
+sudo RCLONE_CONFIG=/etc/mr-taskfield/rclone.conf rclone config
 ```
 
-Use your own backup tool if you already have one.
+Create `/etc/mr-taskfield/offsite-backup.env`:
 
-### Restore a backup
+```bash
+BACKUP_DIR=/var/backups/mr-taskfield
+OFFSITE_REMOTE=crypt:mr-taskfield-backups
+OFFSITE_KEEP_DAYS=30
+RCLONE_CONFIG=/etc/mr-taskfield/rclone.conf
+# Same webhook as the app, so a failed copy alerts you too.
+# ALERT_WEBHOOK_URL=https://hooks.slack.com/services/...
+```
 
-Test this on a spare server or test folder before you need it.
+```bash
+sudo chown root:root /etc/mr-taskfield/offsite-backup.env
+sudo chmod 600 /etc/mr-taskfield/offsite-backup.env
+```
 
-Stop the app, remove the old write-ahead files, put the backup in place and start
-the app again:
+The script `scripts/offsite-backup.mjs` copies `app-*.db` with `rclone copy`.
+It never deletes a remote file just because it is missing locally, so a lost
+backup folder cannot wipe the offsite copy. It prunes remote files older than
+`OFFSITE_KEEP_DAYS` only after a good copy, then checks that the newest file is
+on the remote with the same size. On failure it writes `[backup]` to the log
+and posts to `ALERT_WEBHOOK_URL` when that is set. It exits with an error.
+
+Create `/etc/systemd/system/mr-taskfield-offsite-backup.service`:
+
+```ini
+[Unit]
+Description=Copy Mr. TaskField backups offsite
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mr-taskfield
+Group=mr-taskfield
+EnvironmentFile=/etc/mr-taskfield/offsite-backup.env
+Environment=RCLONE_CACHE_DIR=/tmp/rclone-cache
+ExecStart=/usr/bin/node /opt/mr-taskfield/scripts/offsite-backup.mjs
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/backups/mr-taskfield
+```
+
+Create `/etc/systemd/system/mr-taskfield-offsite-backup.timer`:
+
+```ini
+[Unit]
+Description=Daily offsite copy of Mr. TaskField backups
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable the timer, run a copy now and check the result:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now mr-taskfield-offsite-backup.timer
+sudo systemctl start mr-taskfield-offsite-backup.service
+sudo systemctl list-timers mr-taskfield-offsite-backup.timer --no-pager
+sudo journalctl -u mr-taskfield-offsite-backup.service -n 20 --no-pager
+sudo RCLONE_CONFIG=/etc/mr-taskfield/rclone.conf \
+  rclone lsf crypt:mr-taskfield-backups --include 'app-*.db'
+```
+
+The service log must show `[backup] Offsite copy ok: app-...db`. Run the service
+by hand once more after the next local backup, and confirm that the remote list
+shows the new file. Use your own backup tool instead if you already have one;
+keep the same rules: copy only, prune only after a good copy, check the result,
+and alert on failure.
+
+### Restore a backup and run the drill
+
+Run the restore drill once before launch and after each change to backups or
+deploys. It copies the backup to a temporary folder, opens the copy and checks
+it, so it does not touch the live data or the running app:
+
+```bash
+BACKUP=$(ls -1t /var/backups/mr-taskfield/app-*.db | head -n 1)
+node /opt/mr-taskfield/scripts/restore-drill.mjs "$BACKUP"
+```
+
+The pass check is this line:
+
+```text
+[restore-drill] PASS: backup opens and passes the integrity check
+```
+
+The drill also prints `integrity: ok` and row counts for fields, tasks, accounts,
+orders and licences when those tables exist. If it prints `[restore-drill] FAIL`
+and exits with code 1, do not rely on that file. Pick an older backup or check
+the backup service log, then run the drill again.
+
+For a real restore, run the drill on the file first. Then stop the app, move the
+old database aside, remove the old write-ahead files, put the backup in place and
+start the app again:
 
 ```bash
 sudo systemctl stop mr-taskfield
+sudo mv /var/lib/mr-taskfield/app.db /var/lib/mr-taskfield/app.db.before-restore
 sudo rm -f /var/lib/mr-taskfield/app.db-wal /var/lib/mr-taskfield/app.db-shm
 sudo -u mr-taskfield cp /var/backups/mr-taskfield/app-YYYYMMDDTHHMMSSZ.db \
   /var/lib/mr-taskfield/app.db
@@ -366,8 +488,18 @@ sudo -u mr-taskfield chmod 600 /var/lib/mr-taskfield/app.db
 sudo systemctl start mr-taskfield
 ```
 
-Check the service log and open the admin portal. Confirm that orders, licences
-and actions are present.
+Pass check after the restore:
+
+```bash
+curl -i https://tasks.example.com/health
+sudo journalctl -u mr-taskfield -n 30 --no-pager
+```
+
+`/health` must return `200` with `"status":"up"`, and the log must have no
+errors. Open the admin portal and confirm that the orders, licences and actions
+you expect are present, and open the app to check one account's work. Keep
+`app.db.before-restore` until you are sure, then delete it. Do the same on a
+spare server or test folder once before launch.
 
 ## 6. Update the app
 
@@ -404,6 +536,15 @@ when the status is not `200`. From the server you can test it with:
 curl -i https://tasks.example.com/health
 ```
 
+If you use `PUBLIC_PORT` for a tunnel, the public edge answers `/health` as
+well as the admin path and the Polar webhook. It also serves read-only share
+links (`/share/<token>`), the public field API (`/api/public/fields/<token>`)
+and the static files that page needs (`/styles.css`, `/js/share.js`,
+`/logo.svg`). Point the uptime checker at `https://<tunnel-address>/health`.
+Other app pages and private API paths still return `404` on that edge. Test the
+tunnel address from outside the server with the same `curl -i` command, and
+open one share link through the tunnel address after a deploy.
+
 ## Before public customer launch
 
 - Keep `PUBLIC_URL` set to the public HTTPS address. Sign-in is off without it.
@@ -412,6 +553,14 @@ curl -i https://tasks.example.com/health
 - Create the production Polar product, token and webhook endpoint.
 - Check the startup log for `[buy] Public Buy page is on`. Open `/buy`, pay in
   Polar sandbox first, and check that the key arrives by email.
+- Set `SUPPORT_EMAIL` to an inbox someone watches, and send a test message to
+  it. Set `SELLER_NAME`, `SELLER_ADDRESS` and `REFUND_DAYS`, then open
+  `/terms`, `/privacy`, `/refunds`, `/support` and `/buy`. Confirm the seller,
+  address, support email and refund window show with no "not set" message.
+  Check that the startup log has no `[support]` or `[legal]` warning.
 - Send a real test email and open its sign-in link. Check that the session cookie
   has the `Secure` flag.
-- Test one full backup restore and keep the backup copy offsite.
+- Run the restore drill on the newest backup and confirm
+  `[restore-drill] PASS: backup opens and passes the integrity check`. Do one
+  full restore test on a spare server or test folder, and keep a backup copy
+  offsite.

@@ -62,12 +62,13 @@ This removes every field, task, step, note and link in the account now, and puts
 
 **Full server restore:**
 
-1. Stop the server.
-2. Copy the saved `app.db` into the data folder. Settings → Backup shows the folder path.
-3. Remove any old `app.db-wal` and `app.db-shm` beside it.
-4. Start the server.
+1. Check the backup file first: run `node scripts/restore-drill.mjs <path-to-app.db>`. It must print `[restore-drill] PASS: backup opens and passes the integrity check`.
+2. Stop the server.
+3. Copy the saved `app.db` into the data folder. Settings → Backup shows the folder path.
+4. Remove any old `app.db-wal` and `app.db-shm` beside it.
+5. Start the server, check `/health` returns `200` with `"status":"up"`, and check the log for errors.
 
-A full SQLite restore also brings back orders, licences and the admin action log. Customer export files never include admin data.
+A full SQLite restore also brings back orders, licences and the admin action log. Customer export files never include admin data. DEPLOYING.md has the exact Linux server commands and the full pass check.
 
 ## Sign out a lost device
 
@@ -100,6 +101,8 @@ Revoking does not erase data that was already cached on the lost device. It stop
 - revoking a lost device and checking that its session and account access are gone.
 
 `tests/offline-queue.spec.mjs` covers the rest of the offline queue: a new task and a new field, a field edit, a note added and deleted, a task delete and a field delete. It checks that each one waits on the device and then reaches the other device.
+
+`tests/backup-restore-server.test.mjs` copies `app.db` from one data folder to another and checks that orders, licences and the action log come back. `tests/restore-drill.test.mjs` checks that `scripts/restore-drill.mjs` passes on a good SQLite backup and fails on a corrupt or missing file.
 
 Run them with:
 
