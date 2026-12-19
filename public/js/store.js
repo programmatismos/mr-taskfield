@@ -69,8 +69,8 @@ export async function load() {
 /** `/api/state` and a sync page send the same camelCase rows; both come through here. */
 function fieldRow(f) {
   return {
-    id: f.id, name: f.name, description: f.description, color: f.color,
-    priorityUrgency: f.priorityUrgency ?? null, createdAt: f.createdAt,
+    id: f.id, name: f.name, description: f.description, color: f.color, emoji: f.emoji ?? null,
+    priorityUrgency: f.priorityUrgency ?? null, createdAt: f.createdAt, rev: f.rev ?? 0,
   };
 }
 
@@ -209,17 +209,55 @@ async function request(method, path, body) {
   return data;
 }
 
+const signedIn = () => auth.signedIn && !!auth.user;
+const syncApi = () => import('./sync.js');
+
 export const api = {
-  createField: (body) => request('POST', '/api/fields', body),
-  updateField: (id, body) => request('PATCH', `/api/fields/${id}`, body),
-  deleteField: (id) => request('DELETE', `/api/fields/${id}`),
-  restoreField: (id) => request('POST', `/api/fields/${id}/restore`, {}),
-  createTask: (body) => request('POST', '/api/tasks', body),
+  // Signed-in writes go through the sync outbox, so they wait offline and keep
+  // the revision they started from. Signed out, they go straight to the server.
+  createField: async (body) => (signedIn() ? (await syncApi()).queueFieldCreate(body) : request('POST', '/api/fields', body)),
+  updateField: async (id, body) => {
+    if (!signedIn()) return request('PATCH', `/api/fields/${id}`, body);
+    const field = fieldOf(id);
+    if (!field) throw new Error('Field not found');
+    return (await syncApi()).queueFieldUpdate(field, body);
+  },
+  deleteField: async (id) => (signedIn()
+    ? (await syncApi()).queueFieldDelete(fieldOf(id))
+    : request('DELETE', `/api/fields/${id}`)),
+  restoreField: async (id) => {
+    if (signedIn() && (await syncApi()).cancelQueuedDelete('field', id)) return { ok: true };
+    return request('POST', `/api/fields/${id}/restore`, {});
+  },
+  createTask: async (body) => (signedIn() ? (await syncApi()).queueTaskCreate(body) : request('POST', '/api/tasks', body)),
   // One request, one commit: either every selected row changes or none does (§16).
-  bulkTask: (body) => request('POST', '/api/tasks/bulk', body),
-  updateTask: (id, body) => request('PATCH', `/api/tasks/${id}`, body),
-  deleteTask: (id) => request('DELETE', `/api/tasks/${id}`),
-  restoreTask: (id, dependsOn) => request('POST', `/api/tasks/${id}/restore`, { dependsOn }),
+  bulkTask: async (body) => {
+    if (signedIn() && body?.action === 'delete') {
+      const { queueTaskDelete } = await syncApi();
+      let affected = 0;
+      for (const id of body.ids || []) {
+        const task = taskOf(id);
+        if (!task) continue;
+        await queueTaskDelete(task);
+        affected++;
+      }
+      return { ok: true, bulk: { affected } };
+    }
+    return request('POST', '/api/tasks/bulk', body);
+  },
+  updateTask: async (id, body) => {
+    if (!signedIn()) return request('PATCH', `/api/tasks/${id}`, body);
+    const task = taskOf(id);
+    if (!task) throw new Error('Task not found');
+    return (await syncApi()).queueTaskUpdate(task, body);
+  },
+  deleteTask: async (id) => (signedIn()
+    ? (await syncApi()).queueTaskDelete(taskOf(id))
+    : request('DELETE', `/api/tasks/${id}`)),
+  restoreTask: async (id, dependsOn) => {
+    if (signedIn() && (await syncApi()).cancelQueuedDelete('task', id)) return { ok: true };
+    return request('POST', `/api/tasks/${id}/restore`, { dependsOn });
+  },
   completeTask: (id, body = {}) => request('POST', `/api/tasks/${id}/complete`, body),
   reopenTask: (id) => request('POST', `/api/tasks/${id}/reopen`, {}),
   restoreTaskState: (id, body) => request('POST', `/api/tasks/${id}/state`, body),
@@ -228,11 +266,26 @@ export const api = {
   markReminded: (id) => request('POST', `/api/tasks/${id}/reminded`, {}),
   resumeSeries: (id) => request('POST', `/api/tasks/${id}/resume-series`, {}),
   setStepDone: (id, done) => request('PATCH', `/api/steps/${id}`, { done }),
-  addNote: (taskId, text) => request('POST', `/api/tasks/${taskId}/notes`, { body: text }),
-  deleteNote: (id) => request('DELETE', `/api/notes/${id}`),
+  addNote: async (taskId, text) => (signedIn()
+    ? (await syncApi()).queueNoteAdd(taskOf(taskId), text)
+    : request('POST', `/api/tasks/${taskId}/notes`, { body: text })),
+  deleteNote: async (id) => {
+    if (signedIn()) {
+      const note = store.notes.find((n) => n.id === id);
+      const task = note ? taskOf(note.taskId) : null;
+      if (task) return (await syncApi()).queueNoteDelete(task, id);
+    }
+    return request('DELETE', `/api/notes/${id}`);
+  },
   promoteNote: (id, mode) => request('POST', `/api/notes/${id}/promote`, { mode }),
   // The answer is the whole state again, plus the rows the import added.
-  importData: (data) => request('POST', '/api/import', { data }),
+  importData: async (data, { replace = false } = {}) => {
+    const out = await request('POST', '/api/import', { data, replace });
+    // Replace makes the server copy the truth: queued rows from this device must
+    // not push later and bring removed rows back.
+    if (replace && signedIn()) (await syncApi()).clearOutbox();
+    return out;
+  },
 };
 
 /* ---------- preferences ---------- */
@@ -384,6 +437,59 @@ export const accountApi = {
 
 // Filled by loadKeys() on the AI keys tab. Keys belong to the user id in the
 // session, or to local mode when there is no session.
+const KEY_PROVIDER_NAMES = {
+  openai: 'OpenAI', anthropic: 'Anthropic', google: 'Google Gemini',
+  openrouter: 'OpenRouter', nvidia: 'NVIDIA NIM', custom: 'Custom',
+};
+const KEY_PREFIXES = [
+  ['nvapi-', 'nvidia'], ['sk-ant-', 'anthropic'], ['sk-or-', 'openrouter'],
+  ['sk-proj-', 'openai'], ['sk-', 'openai'], ['AIza', 'google'],
+];
+
+/** The provider a key looks like it belongs to, or null when the shape is unknown. */
+export function keyProviderGuess(key) {
+  const text = String(key ?? '').trim();
+  for (const [prefix, provider] of KEY_PREFIXES) {
+    if (text.startsWith(prefix)) return provider;
+  }
+  return null;
+}
+
+/** Plain warning when a key does not match the chosen provider, else an empty string. */
+export function keyProviderWarning(providerId, key) {
+  const guess = keyProviderGuess(key);
+  if (!guess || !providerId || providerId === 'custom' || guess === providerId) return '';
+  const right = KEY_PROVIDER_NAMES[guess] || guess;
+  const chosen = KEY_PROVIDER_NAMES[providerId] || providerId;
+  return `This key looks like a ${right} key, but ${chosen} is selected. Choose ${right}, or the provider will refuse the key (401).`;
+}
+
+// Recognisable model families and the provider they belong to in this app.
+const MODEL_FAMILIES = [
+  [/^(?:gpt-|chatgpt-|o[134](?:-|$))/, 'openai'],
+  [/^claude/, 'anthropic'],
+  [/^gemini/, 'google'],
+  [/^glm/, 'nvidia'],
+];
+
+/** Plain warning when a model name does not look like it belongs to the chosen provider. */
+export function modelProviderWarning(providerId, model) {
+  const text = String(model ?? '').trim().toLowerCase();
+  if (!text || !providerId || providerId === 'custom' || providerId === 'openrouter') return '';
+  const chosen = KEY_PROVIDER_NAMES[providerId] || providerId;
+  const slash = text.indexOf('/');
+  const tail = slash >= 0 ? text.slice(slash + 1) : text;
+  const family = MODEL_FAMILIES.find(([pattern]) => pattern.test(tail))?.[1] || null;
+  if (family && family !== providerId) {
+    const right = KEY_PROVIDER_NAMES[family] || family;
+    return `This model looks like ${right}, not ${chosen}. Check the provider, or the provider may refuse the model (404).`;
+  }
+  if (slash >= 0 && ['openai', 'anthropic', 'google'].includes(providerId)) {
+    const vendor = text.slice(0, slash);
+    return `This model name starts with “${vendor}/”, which ${chosen} usually does not use. Check the provider, or the provider may refuse the model (404).`;
+  }
+  return '';
+}
 export const keys = { loaded: false, list: [], providers: [] };
 
 function applyKeys(data) {
@@ -494,6 +600,16 @@ export const aiApi = {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'The draft did not work');
+    return data;
+  },
+  apply: async (body) => {
+    const res = await fetch('/api/ai/apply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'The changes did not save');
     return data;
   },
 };

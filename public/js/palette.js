@@ -6,7 +6,7 @@ export function openPalette({ onChoose }) {
   const items = [
     { kind: 'all', label: 'All tasks', count: openTasks().length, icon: 'inbox' },
     ...VIEWS.map((v) => ({ kind: 'view', id: v.key, label: `Show ${v.label.toLowerCase()}`, icon: 'target' })),
-    ...store.fields.map((f) => ({ kind: 'field', id: f.id, label: f.name, count: openCountIn(f.id), color: f.color, icon: 'layers' })),
+    ...store.fields.map((f) => ({ kind: 'field', id: f.id, label: `${f.emoji ? `${f.emoji} ` : ''}${f.name}`, count: openCountIn(f.id), color: f.color, icon: 'layers' })),
     ...store.tasks.filter((t) => !t.completedAt).map((t) => ({ kind: 'task', id: t.id, label: t.title, icon: 'check' })),
     { kind: 'new', label: 'New task', icon: 'plus' },
   ];

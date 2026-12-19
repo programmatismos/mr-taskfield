@@ -96,7 +96,7 @@ const camelTask = (r) => ({
 });
 
 const camelField = (r) => ({
-  id: r.id, name: r.name, description: r.description, color: r.color,
+  id: r.id, name: r.name, description: r.description, color: r.color, emoji: r.emoji ?? null,
   priorityUrgency: r.priority_urgency ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at, rev: r.rev ?? 0,
 });
@@ -330,8 +330,14 @@ export function pushChanges({ userId, deviceId, cursor = null, rows = [] }) {
   const conflicts = [];
   const rejected = [];
 
-  // Fields first: a task can only land in a field that exists.
-  const ordered = [...rows].sort((a, b) => rank(a) - rank(b));
+  // Fields first: a task can only land in a field that exists. Tasks that wait on
+  // another task in the same batch go after it, so a local id can be mapped first.
+  const fields = rows.filter((r) => r?.entity === 'field');
+  const tasks = orderBatchTasks(rows.filter((r) => r?.entity === 'task'));
+  const others = rows.filter((r) => r?.entity !== 'field' && r?.entity !== 'task');
+  const ordered = [...fields, ...tasks, ...others];
+  const fieldIds = new Map();
+  const taskIds = new Map();
   for (const row of ordered) {
     const entity = row?.entity === 'field' ? 'field' : row?.entity === 'task' ? 'task' : null;
     if (!entity) {
@@ -344,7 +350,11 @@ export function pushChanges({ userId, deviceId, cursor = null, rows = [] }) {
     }
     try {
       applied.push(tx(() => {
-        const result = applyRow(entity, row, userId);
+        const result = applyRow(entity, withMappedRefs(row, fieldIds, taskIds), userId);
+        if (result.from !== result.id) {
+          if (entity === 'field') fieldIds.set(result.from, result.id);
+          else taskIds.set(result.from, result.id);
+        }
         recordRevisionDevice(userId, result.entity, result.id, result.rev, deviceId);
         return result;
       }));
@@ -364,7 +374,29 @@ export function pushChanges({ userId, deviceId, cursor = null, rows = [] }) {
   return { cursor: storedCursor(userId, deviceId), applied, conflicts, rejected, purged };
 }
 
-const rank = (row) => (row?.entity === 'field' ? 0 : 1);
+/** Orders tasks so one that depends on a new task in this batch comes after it. */
+function orderBatchTasks(taskRows) {
+  const pending = [...taskRows];
+  const out = [];
+  while (pending.length) {
+    const idx = pending.findIndex((r) => !(Array.isArray(r.dependsOn) ? r.dependsOn : [])
+      .some((d) => d !== r.id && pending.some((x) => x !== r && x.id === d)));
+    const [row] = pending.splice(idx >= 0 ? idx : 0, 1);
+    out.push(row);
+  }
+  return out;
+}
+
+/** Rewrites a local field or task id to the server id made earlier in this push. */
+function withMappedRefs(row, fieldIds, taskIds) {
+  if (row?.entity !== 'task') return row;
+  let out = row;
+  if (fieldIds.has(out.fieldId)) out = { ...out, fieldId: fieldIds.get(out.fieldId) };
+  if (Array.isArray(out.dependsOn) && out.dependsOn.some((d) => taskIds.has(d))) {
+    out = { ...out, dependsOn: out.dependsOn.map((d) => taskIds.get(d) || d) };
+  }
+  return out;
+}
 
 function applyRow(entity, row, userId) {
   const baseRev = Number.isFinite(row.baseRev) ? row.baseRev : 0;
@@ -377,7 +409,7 @@ function applyFieldRow(row, baseRev, userId) {
   if (!current) {
     if (baseRev !== 0) throw conflict('field', row.id, null);
     if (!String(row.name ?? '').trim()) throw new HttpError(400, 'A field needs a name');
-    const id = createField({ name: String(row.name).trim(), description: row.description, color: row.color, priorityUrgency: row.priorityUrgency });
+    const id = createField({ name: String(row.name).trim(), description: row.description, color: row.color, emoji: row.emoji, priorityUrgency: row.priorityUrgency });
     return { entity: 'field', from: row.id, id, rev: revOf('field', userId, id) };
   }
 
@@ -393,7 +425,7 @@ function applyFieldRow(row, baseRev, userId) {
     throw conflict('field', row.id, { id: row.id, rev: current.rev ?? 0, deleted: true }, winnerDeviceFor(userId, 'field', row.id, current.rev ?? 0));
   }
 
-  updateField(row.id, { name: row.name, description: row.description, color: row.color, priorityUrgency: row.priorityUrgency });
+  updateField(row.id, { name: row.name, description: row.description, color: row.color, emoji: row.emoji, priorityUrgency: row.priorityUrgency });
   return { entity: 'field', from: row.id, id: row.id, rev: revOf('field', userId, row.id) };
 }
 

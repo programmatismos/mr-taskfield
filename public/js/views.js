@@ -10,6 +10,37 @@ import { esc } from './ui.js';
 /* ---------- sidebar ---------- */
 
 const FIELDS_OPEN_KEY = 'fields.navFieldsOpen';
+const FIRST_RUN_KEY = 'fields.firstRunDone';
+
+/** The Start here guide stays until the person adds a task or dismisses it. */
+export function firstRunDone() {
+  try { return localStorage.getItem(FIRST_RUN_KEY) === '1'; } catch { return false; }
+}
+
+export function markFirstRunDone() {
+  try { localStorage.setItem(FIRST_RUN_KEY, '1'); } catch { /* private mode */ }
+}
+
+function firstRunHtml() {
+  if (firstRunDone()) return '';
+  const hasFields = store.fields.length > 0;
+  const steps = hasFields
+    ? ['Write one task in plain words.', 'Pick a field if the first one is not right.', 'Save it. Next 3 then shows what to do next.']
+    : ['Create a field for your work.', 'Add one task that matters today.', 'Save it. Next 3 then shows what to do next.'];
+  return `
+    <section class="first-run" aria-labelledby="first-run-title">
+      <div class="first-run-main">
+        <span class="first-run-kicker">Start here</span>
+        <h2 id="first-run-title">Make one task yours</h2>
+        <p class="small muted">The fields and tasks here are examples. Add one thing you need to do, and the app starts helping you.</p>
+        <ol class="first-run-steps small">${steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
+      </div>
+      <div class="first-run-actions">
+        <button class="btn btn-primary" data-action="first-run-start">${icon('plus', 14)} ${hasFields ? 'Add my first task' : 'Create my first field'}</button>
+        <button class="btn btn-ghost btn-sm" data-action="dismiss-first-run">Dismiss</button>
+      </div>
+    </section>`;
+}
 
 /**
  * A field can score priority with its own mix. Mark those: a word where there is
@@ -22,6 +53,10 @@ function ownMixMark(field, compact = false) {
   return compact
     ? `<span class="mix-dot" data-tip="${esc(tip)}" aria-label="${esc(tip)}"></span>`
     : `<span class="tag own-mix" data-tip="${esc(tip)}" aria-label="${esc(tip)}">own mix</span>`;
+}
+
+function fieldEmoji(field) {
+  return field?.emoji ? `<span class="field-emoji" aria-hidden="true">${esc(field.emoji)}</span>` : '';
 }
 
 /* The field list under "All fields" starts folded and remembers the choice. */
@@ -38,7 +73,7 @@ export function sidebarHtml({ kind, fieldId }) {
     <div class="nav-row nav-field ${active ? 'active' : ''}">
       <button class="nav-main" data-nav-field="${f.id}"${active ? ' aria-current="page"' : ''}>
         <span class="swatch" style="background:${esc(f.color || '#9aa3b2')}"></span>
-        <span class="nav-name">${esc(f.name)}</span>
+        ${fieldEmoji(f)}<span class="nav-name">${esc(f.name)}</span>
         ${ownMixMark(f, true)}
         <span class="nav-count">${openCountIn(f.id)}</span>
       </button>
@@ -197,7 +232,7 @@ export function rowHtml(task, view) {
           <span class="title-text">${esc(task.title)}</span>
         </button>
         <span class="badge ${task.goalHorizon}">${horizon.label}</span>
-        ${(view.kind === 'all' || view.kind === 'timeline') && field ? `<span class="field-badge"><span class="swatch" style="background:${esc(field.color || '#9aa3b2')}"></span>${esc(field.name)}</span>` : ''}
+        ${(view.kind === 'all' || view.kind === 'timeline') && field ? `<span class="field-badge"><span class="swatch" style="background:${esc(field.color || '#9aa3b2')}"></span>${fieldEmoji(field)}${esc(field.name)}</span>` : ''}
       </div>
       <div class="row-meta">${metaBits(task)}</div>
     </div>
@@ -333,10 +368,10 @@ export function fieldPageHtml(view) {
   return `
   <main class="main">
     <div class="page">
-      <p class="crumbs"><a href="#/fields">All fields</a><span aria-hidden="true">›</span><span>${esc(field.name)}</span></p>
+      <p class="crumbs"><a href="#/fields">All fields</a><span aria-hidden="true">›</span><span>${fieldEmoji(field)}${esc(field.name)}</span></p>
       <header class="page-head">
         <div>
-          <h1 id="page-title" tabindex="-1">${esc(field.name)} ${ownMixMark(field)}</h1>
+          <h1 id="page-title" tabindex="-1">${fieldEmoji(field)}${esc(field.name)} ${ownMixMark(field)}</h1>
           ${field.description ? `<p class="sub">${esc(field.description)}</p>` : ''}
           ${ownShare === null ? '' : `<p class="sub own-mix-line">Priority uses urgency ${ownShare}% \u00b7 value ${100 - ownShare}% in this field, not the default mix.</p>`}
         </div>
@@ -383,6 +418,8 @@ export function allTasksPageHtml(view) {
           <button class="btn btn-primary" data-action="new-task">${icon('plus', 14)} New task</button>
         </div>
       </header>
+
+      ${firstRunHtml()}
 
       <div class="pills">
         <span class="pill"><b>${s.open}</b> open tasks</span>
@@ -660,7 +697,7 @@ export function fieldsPageHtml(view) {
       return `<div class="field-list-row">
         <a class="field-list-main" href="#/field/${f.id}">
           <span class="swatch" style="background:${esc(f.color || '#9aa3b2')}"></span>
-          <span class="field-list-name">${esc(f.name)} ${ownMixMark(f)}</span>
+          <span class="field-list-name">${fieldEmoji(f)}${esc(f.name)} ${ownMixMark(f)}</span>
           <span class="field-list-desc">${esc(f.description || '')}</span>
           <span class="field-list-count">${open} open</span>
         </a>
@@ -690,7 +727,7 @@ export function fieldsPageHtml(view) {
       <span class="field-card-bar" style="background:${esc(f.color || '#9aa3b2')}"></span>
       <div class="field-card-top">
         <a class="field-card-body" href="#/field/${f.id}">
-          <span class="field-card-name">${esc(f.name)} ${ownMixMark(f)}</span>
+          <span class="field-card-name">${fieldEmoji(f)}<span class="field-card-title">${esc(f.name)} ${ownMixMark(f)}</span></span>
           <span class="field-card-desc">${esc(f.description || 'No description')}</span>
         </a>
         <span class="field-card-tools">
@@ -718,9 +755,11 @@ export function fieldsPageHtml(view) {
             <a class="icon-btn ${layout === 'grid' ? 'active' : ''}" href="#/fields?view=grid" aria-label="Card view" title="Card view"${layout === 'grid' ? ' aria-current="true"' : ''}>${icon('grid', 15)}</a>
             <a class="icon-btn ${layout === 'list' ? 'active' : ''}" href="#/fields?view=list" aria-label="List view" title="List view"${layout === 'list' ? ' aria-current="true"' : ''}>${icon('list', 15)}</a>
           </div>
+          <button class="btn" data-action="ai-ask">${icon('sparkle', 14)} Ask AI</button>
           <button class="btn btn-primary" data-action="new-field">${icon('plus', 14)} New field</button>
         </div>
       </header>
+      ${firstRunHtml()}
       <section class="today" aria-label="Today">
         <div class="today-head">
           <h2>Today</h2>

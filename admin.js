@@ -111,7 +111,7 @@ function parseText(value, max) {
   return text ? text.slice(0, max) : null;
 }
 
-export function setupAdmin({ basePath, password, readBody, readRawBody, send, callerIp, isHttps = (req) => Boolean(req.socket && req.socket.encrypted), polar = null, email = null }) {
+export function setupAdmin({ basePath, password, readBody, readRawBody, send, callerIp, isHttps = (req) => Boolean(req.socket && req.socket.encrypted), polar = null, email = null, buy = null }) {
   const cleanPath = String(basePath ?? '').trim().replace(/\/+$/, '');
   if (!/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(cleanPath)
     || cleanPath.length < 8
@@ -598,8 +598,68 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
 
   const polarCheckoutOn = () => Boolean(polar?.accessToken && polar?.productId);
   const polarWebhookOn = () => Boolean(polar?.webhookSecret);
+  const buyConfig = {
+    valid: buy?.valid !== false,
+    price: Number(buy?.price ?? 20),
+    currency: String(buy?.currency ?? 'USD').toUpperCase(),
+    seats: Number(buy?.seats ?? 2),
+    termDays: Number(buy?.termDays ?? 365),
+  };
+  // The public Buy page turns on only when a payment can be paid and delivered.
+  const buyOn = () => buyConfig.valid && buyConfig.price > 0 && polarCheckoutOn() && polarWebhookOn() && emailOn();
+  const BUY_WINDOW_MS = 10 * 60 * 1000;
+  const BUY_MAX_PER_IP = 20;
+  const buyHits = new Map();
 
-  async function createCheckout(id) {
+  function checkBuyLimit(ip) {
+    const key = String(ip || 'unknown');
+    const nowMs = Date.now();
+    const recent = (buyHits.get(key) || []).filter((t) => nowMs - t < BUY_WINDOW_MS);
+    if (recent.length >= BUY_MAX_PER_IP) throw new HttpError(429, 'Too many checkout requests. Try again later.');
+    recent.push(nowMs);
+    buyHits.set(key, recent);
+    if (buyHits.size > 1000) {
+      for (const [k, list] of buyHits) {
+        if (!list.some((t) => nowMs - t < BUY_WINDOW_MS)) buyHits.delete(k);
+      }
+    }
+  }
+
+  function publicBuyOffer() {
+    return {
+      enabled: buyOn(),
+      price: buyConfig.price,
+      currency: buyConfig.currency,
+      seats: buyConfig.seats,
+      termDays: buyConfig.termDays,
+    };
+  }
+
+  // A public checkout makes a real pending order first, so the webhook can find it.
+  async function createPublicCheckout({ email, name, ip = null, successUrl = null } = {}) {
+    if (!buyOn()) throw new HttpError(503, 'Buying is not open right now. Try again later.');
+    checkBuyLimit(ip);
+    const order = createOrder({
+      customerEmail: email,
+      customerName: name,
+      seats: buyConfig.seats,
+      amount: buyConfig.price,
+      currency: buyConfig.currency,
+      expiresAt: new Date(Date.now() + buyConfig.termDays * 24 * 60 * 60 * 1000).toISOString(),
+      notes: 'Public Buy page',
+    });
+    let checkout;
+    try {
+      checkout = await createCheckout(order.id, { successUrl });
+    } catch (err) {
+      // Do not leave a pending order with no payment link behind a failed call.
+      try { cancelOrder(order.id); } catch { /* keep the Polar error */ }
+      throw err;
+    }
+    return { checkoutUrl: checkout.checkoutUrl };
+  }
+
+  async function createCheckout(id, { successUrl = null } = {}) {
     if (!polarCheckoutOn()) {
       throw new HttpError(400, 'Polar checkout is not set. Set POLAR_ACCESS_TOKEN and POLAR_PRODUCT_ID.');
     }
@@ -623,7 +683,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
       },
     };
     if (order.customer_name) body.customer_name = order.customer_name;
-    if (polar.successUrl) body.success_url = polar.successUrl;
+    if (successUrl || polar.successUrl) body.success_url = successUrl || polar.successUrl;
     let response;
     try {
       response = await fetch(`${polar.apiBase}/v1/checkouts/`, {
@@ -1345,5 +1405,5 @@ CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON admin_actions(created_at
     }
   }
 
-  return { basePath: base, webhookPath: WEBHOOK_PATH, handle, handleWebhook };
+  return { basePath: base, webhookPath: WEBHOOK_PATH, handle, handleWebhook, buyOffer: publicBuyOffer, createPublicCheckout };
 }

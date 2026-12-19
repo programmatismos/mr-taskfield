@@ -38,7 +38,7 @@ function buildElements() {
   const color = new Map((store.fields || []).map((f) => [f.id, f.color || '#9aa3b2']));
   const elements = [];
   for (const f of store.fields || []) {
-    elements.push({ data: { id: `f:${f.id}`, name: f.name, color: color.get(f.id), tone: 'field', fieldId: f.id } });
+    elements.push({ data: { id: `f:${f.id}`, name: `${f.emoji ? `${f.emoji} ` : ''}${f.name}`, color: color.get(f.id), tone: 'field', fieldId: f.id } });
   }
   const taskIds = new Set();
   for (const t of store.tasks || []) {

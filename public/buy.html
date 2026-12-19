@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Buy Mr. TaskField Pro — Mr. TaskField</title>
+  <meta name="description" content="Buy a Mr. TaskField Pro licence and get your key by email.">
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script>
+    try {
+      var savedTheme = localStorage.getItem('fields.theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+    } catch (e) { /* storage blocked: stay light */ }
+  </script>
+</head>
+<body>
+  <main class="legal-shell">
+    <nav class="legal-nav" aria-label="Legal and support">
+      <a href="/">Mr. TaskField</a>
+      <a href="/buy" aria-current="page">Buy</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/terms">Terms</a>
+      <a href="/refunds">Refunds</a>
+      <a href="/support">Support</a>
+    </nav>
+    <h1>Buy Mr. TaskField Pro</h1>
+    <p>Pro adds device seats for sync, so you can use your account on more than one device. Your licence key arrives by email after payment.</p>
+    <div id="buy-status" class="banner" role="status" hidden></div>
+    <section class="buy-card" aria-label="Pro licence">
+      <div class="spread">
+        <strong id="buy-name">Mr. TaskField Pro</strong>
+        <span id="buy-price" class="buy-price">…</span>
+      </div>
+      <p id="buy-terms" class="small muted" style="margin:0">Loading the offer…</p>
+      <form id="buy-form" class="buy-form" hidden>
+        <div class="field-row">
+          <label for="buy-email">Email (your licence key goes here)</label>
+          <input id="buy-email" name="email" type="email" required autocomplete="email" placeholder="you@example.com">
+        </div>
+        <div class="field-row">
+          <label for="buy-name-input">Name (optional)</label>
+          <input id="buy-name-input" name="name" type="text" autocomplete="name" placeholder="Your name">
+        </div>
+        <button id="buy-submit" class="btn btn-primary" type="submit">Continue to secure payment</button>
+      </form>
+      <p class="small muted" style="margin:0">Polar is the merchant of record. It handles the card payment, invoice and sales tax. After payment, your licence key is emailed to the address above. Read the <a href="/terms">terms of use</a> and the <a href="/refunds">refund rule</a>.</p>
+    </section>
+    <p class="small muted" style="margin-top:18px">{{SUPPORT_EMAIL_LINE}}</p>
+  </main>
+  <script type="module" src="/js/buy.js"></script>
+</body>
+</html>

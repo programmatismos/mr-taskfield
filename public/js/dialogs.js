@@ -7,6 +7,7 @@ import { esc, openDialog, toast } from './ui.js';
 import { offerFieldUndo, offerFieldMixUndo, captureTasks, offerStateUndo } from './undo.js';
 
 const COLORS = ['#6d4bb8', '#0f766e', '#a8480a', '#1f5fa8', '#b3366f', '#3f6212'];
+const FIELD_EMOJIS = ['📋', '🚀', '🎯', '💼', '🏠', '📚', '💡', '🛠️', '📈', '🧪', '🎨', '✈️', '🧘', '💰', '📅', '📞', '🛒', '🎓', '🌱', '🔥', '⭐', '❤️', '🧠', '🗂️', '📝', '🔍', '🏗️', '🎉', '🌍', '🧹', '☕', '🐾'];
 
 export function confirmAction({ title, body, confirmLabel, danger = true, onConfirm }) {
   openDialog({
@@ -53,6 +54,7 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
     name: existing?.name || '',
     description: existing?.description || '',
     color: existing?.color || null,
+    emoji: existing?.emoji || null,
     priorityUrgency: existing?.priorityUrgency ?? null,
   };
   let mode = 'form';
@@ -88,6 +90,13 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
     <div class="field-row">
       <label for="field-name">Name</label>
       <input id="field-name" type="text" data-field-name value="${esc(draft.name)}" placeholder="e.g. Q1 Launch Prep" autofocus>
+    </div>
+    <div class="field-row">
+      <label>Emoji</label>
+      <div class="emoji-picker" role="group" aria-label="Field emoji">
+        <button type="button" class="emoji-opt" data-emoji="" aria-pressed="${!draft.emoji}" aria-label="No emoji" title="No emoji">None</button>
+        ${FIELD_EMOJIS.map((emoji) => `<button type="button" class="emoji-opt" data-emoji="${emoji}" aria-pressed="${draft.emoji === emoji}" aria-label="Use ${emoji}" title="Use ${emoji}">${emoji}</button>`).join('')}
+      </div>
     </div>
     <div class="field-row">
       <label for="field-desc">Description</label>
@@ -127,7 +136,7 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
 
   const dialog = openDialog({
     title: existing ? 'Edit field' : 'New field',
-    sub: existing ? 'Name, description and colour. The five averages are computed, never typed.' : 'A field is a place for tasks. Nothing else is created yet.',
+    sub: existing ? 'Name, emoji, description and colour. The five averages are computed, never typed.' : 'A field is a place for tasks. Nothing else is created yet.',
     body: `<div id="field-editor-body">${formBody()}</div>`,
     footer: `
       ${existing ? `<button class="btn btn-danger btn-sm" data-field-delete>${icon('trash', 13)} Delete field</button>` : ''}
@@ -167,6 +176,13 @@ export function openFieldEditor({ fieldId = null, onDone } = {}) {
       });
 
       body.addEventListener('click', (ev) => {
+        const emoji = ev.target.closest('[data-emoji]');
+        if (emoji) {
+          draft.emoji = emoji.dataset.emoji || null;
+          body.innerHTML = formBody();
+          syncSave();
+          return;
+        }
         const colour = ev.target.closest('[data-color]');
         if (!colour) return;
         draft.color = colour.dataset.color;

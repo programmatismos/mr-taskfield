@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS fields (
   name TEXT NOT NULL,
   description TEXT,
   color TEXT,
+  emoji TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT,
   rev INTEGER NOT NULL DEFAULT 0,
@@ -121,6 +122,7 @@ for (const [column, type] of [
 for (const [column, type] of [
   ['updated_at', 'TEXT'], ['rev', 'INTEGER NOT NULL DEFAULT 0'], ['deleted_at', 'TEXT'], ['user_id', 'TEXT'],
   ['priority_urgency', 'INTEGER'],
+  ['emoji', 'TEXT'],
 ]) {
   if (!columnsOf('fields').includes(column)) db.exec(`ALTER TABLE fields ADD COLUMN ${column} ${type}`);
 }
@@ -322,8 +324,8 @@ const camelTask = (r) => ({
 export function getState() {
   const userId = uid();
   const fields = db.prepare('SELECT * FROM fields WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at, rowid').all(userId).map((f) => ({
-    id: f.id, name: f.name, description: f.description, color: f.color,
-    priorityUrgency: f.priority_urgency ?? null, createdAt: f.created_at,
+    id: f.id, name: f.name, description: f.description, color: f.color, emoji: f.emoji ?? null,
+    priorityUrgency: f.priority_urgency ?? null, createdAt: f.created_at, rev: f.rev ?? 0,
   }));
   const tasks = db.prepare('SELECT * FROM tasks WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at, rowid').all(userId).map(camelTask);
   const steps = db.prepare(`SELECT s.* FROM task_steps s JOIN tasks t ON t.id = s.task_id
@@ -356,20 +358,27 @@ export function fieldShare(value) {
   return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
 }
 
-export function createField({ name, description, color, priorityUrgency }) {
+export function fieldEmoji(value) {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  return s && s.length <= 24 ? s : null;
+}
+
+export function createField({ name, description, color, emoji, priorityUrgency }) {
   const id = `fld-${randomUUID()}`;
   const stamp = now();
-  db.prepare('INSERT INTO fields (id, user_id, name, description, color, priority_urgency, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)')
-    .run(id, uid(), name, description ?? null, color ?? null, fieldShare(priorityUrgency), stamp, stamp);
+  db.prepare('INSERT INTO fields (id, user_id, name, description, color, emoji, priority_urgency, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run(id, uid(), name, description ?? null, color ?? null, fieldEmoji(emoji), fieldShare(priorityUrgency), stamp, stamp);
   return id;
 }
 
-export function updateField(id, { name, description, color, priorityUrgency }) {
+export function updateField(id, { name, description, color, emoji, priorityUrgency }) {
   const userId = uid();
   const f = db.prepare('SELECT * FROM fields WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(id, userId);
   if (!f) throw new HttpError(404, 'Field not found');
-  db.prepare('UPDATE fields SET name = ?, description = ?, color = ?, priority_urgency = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND user_id = ?')
+  db.prepare('UPDATE fields SET name = ?, description = ?, color = ?, emoji = ?, priority_urgency = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND user_id = ?')
     .run(name ?? f.name, description === undefined ? f.description : description, color === undefined ? f.color : color,
+      emoji === undefined ? f.emoji : fieldEmoji(emoji),
       priorityUrgency === undefined ? f.priority_urgency : fieldShare(priorityUrgency), now(), id, userId);
 }
 
@@ -519,6 +528,9 @@ function updateTaskUnsafe(id, patch) {
 
   const stepsProvided = patch.steps !== undefined;
   const steps = stepsProvided ? normaliseSteps(patch.steps) : null;
+  const oldStepDone = stepsProvided
+    ? new Map(db.prepare('SELECT id, done FROM task_steps WHERE task_id = ?').all(id).map((s) => [s.id, !!s.done]))
+    : null;
   const existingDuration = t.duration;
 
   let duration;
@@ -555,7 +567,12 @@ function updateTaskUnsafe(id, patch) {
     now(), id, userId,
   );
 
-  if (stepsProvided) writeSteps(id, steps);
+  if (stepsProvided) {
+    writeSteps(id, steps);
+    // Completion follows the steps only when a step is added, removed or ticked.
+    const stepStateChanged = steps.some((s) => oldStepDone.get(s.id) !== s.done) || steps.length !== oldStepDone.size;
+    if (stepStateChanged) applyStepCompletionRule(id);
+  }
   if (patch.dependsOn !== undefined) writeDeps(id, patch.dependsOn);
 
   // Editing one occurrence versus the whole series: when asked, copy the shared
@@ -648,6 +665,10 @@ function completeTaskUnsafe(id, { skip = false } = {}) {
   const userId = uid();
   const t = db.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(id, userId);
   if (!t) throw new HttpError(404, 'Task not found');
+  if (!skip) {
+    const steps = db.prepare('SELECT done FROM task_steps WHERE task_id = ?').all(id);
+    if (steps.some((s) => !s.done)) throw new HttpError(400, 'Finish all steps before you complete this task');
+  }
   const stamp = now();
   const recurring = t.repeat_frequency !== 'none';
   const resumeAt = skip && recurring ? advanceDue(t.due_at, t.repeat_frequency, t.repeat_interval) : null;
@@ -676,6 +697,24 @@ function completeTaskUnsafe(id, { skip = false } = {}) {
     return { nextTaskId: newId };
   }
   return { nextTaskId: null };
+}
+
+/*
+ * A task with steps is complete only when every step is done, in any order.
+ * The task opens again when a step is cleared. Tasks with no steps keep their
+ * own state.
+ */
+function applyStepCompletionRule(taskId) {
+  const steps = db.prepare('SELECT done FROM task_steps WHERE task_id = ?').all(taskId);
+  if (!steps.length) return;
+  const t = db.prepare('SELECT completed_at FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL').get(taskId, uid());
+  if (!t) return;
+  if (steps.every((s) => s.done)) {
+    if (!t.completed_at) completeTaskUnsafe(taskId);
+  } else if (t.completed_at) {
+    db.prepare('UPDATE tasks SET completed_at = NULL, updated_at = ?, rev = rev + 1 WHERE id = ? AND user_id = ?')
+      .run(now(), taskId, uid());
+  }
 }
 
 /**
@@ -779,11 +818,14 @@ function moveTaskUnsafe(id, { fieldId, copy = false, copyDependencies = false })
 }
 
 export function setStepDone(stepId, done) {
-  const step = db.prepare(`SELECT s.task_id FROM task_steps s JOIN tasks t ON t.id = s.task_id
-    WHERE s.id = ? AND t.user_id = ? AND t.deleted_at IS NULL`).get(stepId, uid());
-  if (!step) throw new HttpError(404, 'Step not found');
-  db.prepare('UPDATE task_steps SET done = ? WHERE id = ?').run(done ? 1 : 0, stepId);
-  touchTask(step.task_id);
+  return tx(() => {
+    const step = db.prepare(`SELECT s.task_id FROM task_steps s JOIN tasks t ON t.id = s.task_id
+      WHERE s.id = ? AND t.user_id = ? AND t.deleted_at IS NULL`).get(stepId, uid());
+    if (!step) throw new HttpError(404, 'Step not found');
+    db.prepare('UPDATE task_steps SET done = ? WHERE id = ?').run(done ? 1 : 0, stepId);
+    touchTask(step.task_id);
+    applyStepCompletionRule(step.task_id);
+  });
 }
 
 export function addNote(taskId, body) {
@@ -878,8 +920,10 @@ export function bulkTaskAction({ action, ids, fieldId = null, copy = false, copy
   });
 
   if (action === 'complete') {
-    // Completing only touches the rows it applies to (§16): an already-done task is left alone.
-    const open = tasks.filter((t) => !t.completed_at);
+    // Completing only touches the rows it applies to (§16): an already-done task
+    // or a task with open steps is left alone.
+    const open = tasks.filter((t) => !t.completed_at
+      && !db.prepare('SELECT 1 FROM task_steps WHERE task_id = ? AND done = 0').get(t.id));
     return tx(() => {
       // The rows each completion adds are named, so Undo can remove them again.
       const created = [];

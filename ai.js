@@ -12,7 +12,7 @@
  * person approves each part before anything changes. Ask AI can also propose task
  * edits (with steps) and new tasks; the client saves only the parts the person ticks.
  */
-import { HttpError } from './db.js';
+import { db, tx, HttpError, updateTask, createTask, addNote, deleteNote, updateField } from './db.js';
 import { primaryKeyFor } from './keys.js';
 
 const TIMEOUT_MS = 90_000;
@@ -26,7 +26,7 @@ const SHAPES = {
   note: '{"note": string}',
   reminder: '{"dueAt": "YYYY-MM-DDTHH:MM" or null, "reminderMode": "off" | "due_time" | "before_1h" | "before_1d"}',
   dependencies: '{"dependsOn": [ids from the list], "reason": one short sentence}',
-  next: '{"answer": one to three sentences, "picks": [{"id": an id from the list, "why": one short sentence}], "edits": [{"id": an id from the list, "why": one short sentence, and any of "title": string, "description": string, "urgency": 1-10, "value": 1-10, "interest": 1-10, "influence": 1-10, "goalHorizon": "short_term" | "ongoing" | "long_term", "duration": whole minutes, "dueAt": "YYYY-MM-DDTHH:MM", "steps": [{"title": string, "estimatedMinutes": whole minutes, "done": true | false}], "dependsOn": [ids from the task list]}], "creates": [{"fieldId": an id from the fields list, "title": string, "description": string, "urgency": 1-10, "value": 1-10, "interest": 1-10, "influence": 1-10, "goalHorizon": "short_term" | "ongoing" | "long_term", "duration": whole minutes, "steps": [{"title": string, "estimatedMinutes": whole minutes}], "dueAt": "YYYY-MM-DDTHH:MM"}]}',
+  next: '{"answer": one to three sentences, "picks": [{"id": an id from the list, "why": one short sentence}], "edits": [{"id": an id from the list, "why": one short sentence, and any of "title": string, "description": string, "urgency": 1-10, "value": 1-10, "interest": 1-10, "influence": 1-10, "goalHorizon": "short_term" | "ongoing" | "long_term", "duration": whole minutes, "dueAt": "YYYY-MM-DDTHH:MM", "steps": [{"title": string, "estimatedMinutes": whole minutes, "done": true | false}], "dependsOn": [ids from the task list]}], "creates": [{"fieldId": an id from the fields list, "title": string, "description": string, "urgency": 1-10, "value": 1-10, "interest": 1-10, "influence": 1-10, "goalHorizon": "short_term" | "ongoing" | "long_term", "duration": whole minutes, "steps": [{"title": string, "estimatedMinutes": whole minutes}], "dueAt": "YYYY-MM-DDTHH:MM"}], "notes": [{"taskId": an id from the task list, "why": one short sentence, "body": string}], "noteDeletes": [{"id": a note id shown under a task, "why": one short sentence}], "fieldEdits": [{"id": an id from the fields list, "why": one short sentence, and any of "name": string, "description": string}]}',
 };
 
 const ASKS = {
@@ -35,7 +35,7 @@ const ASKS = {
   note: 'Draft one short note to add to this task.',
   reminder: 'Pick a due moment and a reminder mode for this task.',
   dependencies: 'Name the tasks from the list that this task must wait for.',
-  next: 'Answer the request from this list of open tasks and the fields list. You can answer, pick tasks, edit tasks and create tasks when the request asks for it.',
+  next: 'Answer the request from this list of open tasks and the fields list. You can answer, pick tasks, edit tasks, create tasks, add or remove task notes and edit fields when the request asks for it.',
 };
 
 /* ---------- input ---------- */
@@ -68,7 +68,10 @@ function systemFor(kind) {
       'An edit can change the title, description, scores, goalHorizon, duration, dueAt, dependsOn or steps. steps is the full new step list for that task: give each step its title, optional estimatedMinutes, and done only when the completion changes; leave done out to keep a step as it is.',
       'Suggest an edit only when it makes the task better for the request: never set scores low or to 1 to push a task down, and a new due date must be in the future.',
       'Put a new task in creates only when the request asks to add one. Use a fieldId from the fields list. New tasks start open: mark their steps with titles and optional minutes, not done.',
-      'A request that only asks a question gets no edits and no creates.',
+      'Put a new note in notes only when the request asks to add one: taskId from the task list, a short why, and the note body.',
+      'Put an existing note to remove in noteDeletes: the note id shown under its task, and why. Use only note ids from the list.',
+      'Put a change to an existing field in fieldEdits only when the request asks for it: id from the fields list, why, and any of name and description.',
+      'A request that only asks a question gets no edits, creates, notes, noteDeletes or fieldEdits.',
       `dueAt is local wall-clock time with no time zone. Today is ${new Date().toISOString().slice(0, 16)}.`,
     );
   } else {
@@ -99,7 +102,7 @@ function userFor(kind, prompt, context, data, fields = []) {
     const titleOf = (x) => byId.get(x) || '';
     if (fields.length) {
       bits.push('Fields:');
-      for (const field of fields) bits.push(`- ${field.id}: ${field.name}`);
+      for (const field of fields) bits.push(`- ${field.id}: ${field.name}${field.description ? ` — description: ${field.description}` : ''}`);
     }
     bits.push('Open tasks:');
     for (const task of data) {
@@ -114,6 +117,7 @@ function userFor(kind, prompt, context, data, fields = []) {
           task.dependsOn?.length ? `waits for ${task.dependsOn.map((x) => titleOf(x)).filter(Boolean).join(', ')}` : '',
           task.waitingCount ? `${task.waitingCount} task${task.waitingCount === 1 ? '' : 's'} wait on this` : '',
           task.steps?.length ? `steps: ${task.steps.map((s) => `${s.done ? '[done] ' : '[open] '}${s.title}`).join('; ')}` : '',
+          task.notes?.length ? `notes: ${task.notes.map((n) => `${n.id}: ${n.body}`).join('; ')}` : '',
           task.description ? `description: ${task.description}` : '',
         ].filter(Boolean))
         .join('; ');
@@ -133,7 +137,11 @@ function providerError(status) {
   if (status === 401 || status === 403) {
     return new HttpError(502, 'The provider refused the primary key. Check it in Settings → AI keys.');
   }
+  if (status === 404) return new HttpError(502, 'The provider did not find that model. Check the model name in Settings → AI keys.');
   if (status === 429) return new HttpError(502, 'The provider is rate limiting right now; try again shortly.');
+  if (status === 529 || status === 503) {
+    return new HttpError(502, 'The provider is overloaded right now; try again shortly, or choose another model in Settings → AI keys.');
+  }
   return new HttpError(502, `The provider answered ${status}`);
 }
 
@@ -277,6 +285,7 @@ function readScope(value) {
       waitingOn,
       waitingCount: waitingOn.length,
       steps: list(item?.steps, 20).map((s) => ({ title: text(s?.title, 200), done: s?.done === true })).filter((s) => s.title),
+      notes: list(item?.notes, 12).map((n) => ({ id: text(n?.id, 80), body: text(n?.body, 200) })).filter((n) => n.id && n.body),
       description: text(item?.description, 400),
     };
   });
@@ -291,7 +300,7 @@ function readFields(value) {
     const name = text(item?.name, 100);
     if (!id || !name || seen.has(id)) continue;
     seen.add(id);
-    out.push({ id, name });
+    out.push({ id, name, description: text(item?.description, 400) });
   }
   return out;
 }
@@ -364,7 +373,7 @@ function cleanSteps(value) {
   return steps;
 }
 
-function cleanNext(raw, allowed, allowedFields = new Set()) {
+function cleanNext(raw, allowed, allowedFields = new Set(), allowedNotes = new Set()) {
   const answer = text(raw.answer, 1200);
   const picks = [];
   if (Array.isArray(raw.picks)) {
@@ -436,8 +445,47 @@ function cleanNext(raw, allowed, allowedFields = new Set()) {
     }
   }
   const limitedCreates = creates.slice(0, 5);
-  if (!answer && !limited.length && !limitedEdits.length && !limitedCreates.length) throw badAnswer();
-  return { answer, picks: limited, edits: limitedEdits, creates: limitedCreates };
+  const notes = [];
+  if (Array.isArray(raw.notes)) {
+    for (const item of raw.notes) {
+      const taskId = String(item?.taskId ?? '').trim();
+      const body = text(item?.body, 4000);
+      if (!allowed.has(taskId) || !body) continue;
+      if (notes.some((n) => n.taskId === taskId && n.body === body)) continue;
+      notes.push({ taskId, body, why: text(item?.why, 300) });
+    }
+  }
+  const limitedNotes = notes.slice(0, 5);
+  const noteDeletes = [];
+  if (Array.isArray(raw.noteDeletes)) {
+    for (const item of raw.noteDeletes) {
+      const id = String(item?.id ?? '').trim();
+      if (!allowedNotes.has(id) || noteDeletes.some((n) => n.id === id)) continue;
+      noteDeletes.push({ id, why: text(item?.why, 300) });
+    }
+  }
+  const limitedNoteDeletes = noteDeletes.slice(0, 5);
+  const fieldEdits = [];
+  if (Array.isArray(raw.fieldEdits)) {
+    for (const item of raw.fieldEdits) {
+      const id = String(item?.id ?? '').trim();
+      if (!allowedFields.has(id) || fieldEdits.some((f) => f.id === id)) continue;
+      const change = {};
+      const name = text(item?.name, 100);
+      if (name) change.name = name;
+      const description = text(item?.description, 4000);
+      if (description) change.description = description;
+      if (!Object.keys(change).length) continue;
+      fieldEdits.push({ id, why: text(item?.why, 300), ...change });
+    }
+  }
+  const limitedFieldEdits = fieldEdits.slice(0, 5);
+  if (!answer && !limited.length && !limitedEdits.length && !limitedCreates.length
+    && !limitedNotes.length && !limitedNoteDeletes.length && !limitedFieldEdits.length) throw badAnswer();
+  return {
+    answer, picks: limited, edits: limitedEdits, creates: limitedCreates,
+    notes: limitedNotes, noteDeletes: limitedNoteDeletes, fieldEdits: limitedFieldEdits,
+  };
 }
 
 /* ---------- entry ---------- */
@@ -479,15 +527,124 @@ export async function draftFor(userId, body = {}) {
   } catch (err) {
     if (err instanceof HttpError) throw err;
     throw new HttpError(502, err?.name === 'TimeoutError'
-      ? 'The provider did not answer in time'
+      ? 'The provider did not answer within 90 seconds; try again, or choose another model in Settings → AI keys.'
       : 'Could not reach the provider');
   }
 
   const raw = parseJson(answer);
   const allowed = new Set(data.map((row) => row.id));
   const allowedFields = new Set(fields.map((f) => f.id));
+  const allowedNotes = new Set(data.flatMap((row) => (row.notes || []).map((n) => n.id)));
   const draft = kind === 'dependencies' ? cleanDependencies(raw, allowed)
-    : kind === 'next' ? cleanNext(raw, allowed, allowedFields)
+    : kind === 'next' ? cleanNext(raw, allowed, allowedFields, allowedNotes)
       : clean(kind, raw);
   return { kind, provider: key.provider, model: key.model, draft };
+}
+
+/* ---------- apply ---------- */
+
+const AI_APPLY_MAX = 50;
+
+function readAiEdit(raw) {
+  const id = String(raw?.id ?? '').trim();
+  if (!id) throw new HttpError(400, 'Each task edit needs a task id');
+  const patch = {};
+  for (const key of ['title', 'description', 'urgency', 'value', 'interest', 'influence', 'goalHorizon', 'duration', 'dueAt', 'dependsOn', 'steps']) {
+    if (raw?.[key] !== undefined) patch[key] = raw[key];
+  }
+  if (!Object.keys(patch).length) throw new HttpError(400, 'A task edit needs at least one change');
+  if (patch.steps !== undefined) {
+    if (!Array.isArray(patch.steps)) throw new HttpError(400, 'Steps must be a list');
+    patch.steps = patch.steps.map((s) => ({
+      id: typeof s?.id === 'string' ? s.id : null,
+      title: String(s?.title ?? ''),
+      estimatedMinutes: s?.estimatedMinutes ?? null,
+      done: s?.done === true,
+    }));
+  }
+  if (patch.dependsOn !== undefined) {
+    if (!Array.isArray(patch.dependsOn)) throw new HttpError(400, 'Waiting tasks must be a list');
+    patch.dependsOn = patch.dependsOn.map((x) => String(x));
+  }
+  return { id, patch };
+}
+
+function readAiCreate(raw) {
+  const input = {};
+  for (const key of ['fieldId', 'title', 'description', 'urgency', 'value', 'interest', 'influence', 'goalHorizon', 'duration', 'dueAt', 'reminderMode']) {
+    if (raw?.[key] !== undefined) input[key] = raw[key];
+  }
+  if (!String(input.title ?? '').trim()) throw new HttpError(400, 'A new task needs a title');
+  if (!input.fieldId) throw new HttpError(400, 'A new task needs a field');
+  if (Array.isArray(raw?.steps)) {
+    input.steps = raw.steps.map((s) => ({
+      title: String(s?.title ?? ''),
+      estimatedMinutes: s?.estimatedMinutes ?? null,
+      done: false,
+    }));
+  }
+  return input;
+}
+
+function readAiFieldEdit(raw) {
+  const id = String(raw?.id ?? '').trim();
+  if (!id) throw new HttpError(400, 'Each field change needs a field id');
+  const patch = {};
+  if (raw?.name !== undefined) {
+    const name = String(raw.name ?? '').trim();
+    if (!name) throw new HttpError(400, 'A field needs a name');
+    patch.name = name;
+  }
+  if (raw?.description !== undefined) {
+    patch.description = String(raw.description ?? '').trim() || null;
+  }
+  if (!Object.keys(patch).length) throw new HttpError(400, 'A field change needs a name or a description');
+  return { id, patch };
+}
+
+/**
+ * Saves every ticked Ask AI change in one transaction: task edits, new tasks,
+ * new and removed notes, and field edits. If any item fails, none of them save.
+ */
+export function applyAiChanges(body = {}) {
+  const edits = list(body.edits, AI_APPLY_MAX);
+  const creates = list(body.creates, AI_APPLY_MAX);
+  const notes = list(body.notes, AI_APPLY_MAX);
+  const noteDeletes = list(body.noteDeletes, AI_APPLY_MAX);
+  const fieldEdits = list(body.fieldEdits, AI_APPLY_MAX);
+  if (!edits.length && !creates.length && !notes.length && !noteDeletes.length && !fieldEdits.length) {
+    throw new HttpError(400, 'Choose at least one change to apply');
+  }
+  return tx(() => {
+    const applied = { edits: 0, creates: 0, notes: 0, noteDeletes: 0, fieldEdits: 0 };
+    for (const raw of edits) {
+      const { id, patch } = readAiEdit(raw);
+      updateTask(id, patch);
+      applied.edits += 1;
+    }
+    for (const raw of creates) {
+      createTask(readAiCreate(raw));
+      applied.creates += 1;
+    }
+    for (const raw of notes) {
+      const taskId = String(raw?.taskId ?? '').trim();
+      const bodyText = String(raw?.body ?? '').trim();
+      if (!taskId) throw new HttpError(400, 'Each new note needs a task id');
+      if (!bodyText) throw new HttpError(400, 'A note needs text');
+      addNote(taskId, bodyText);
+      applied.notes += 1;
+    }
+    for (const raw of noteDeletes) {
+      const id = String(raw?.id ?? '').trim();
+      if (!id) throw new HttpError(400, 'Each removed note needs a note id');
+      deleteNote(id);
+      applied.noteDeletes += 1;
+    }
+    for (const raw of fieldEdits) {
+      const { id, patch } = readAiFieldEdit(raw);
+      updateField(id, patch);
+      applied.fieldEdits += 1;
+    }
+    return applied;
+  });
 }

@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS provider_keys (
   last_used_at TEXT,
   checked_at TEXT,
   check_status TEXT,
-  check_detail TEXT
+  check_detail TEXT,
+  key_guess TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_provider_keys_user ON provider_keys(user_id);
@@ -70,7 +71,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_keys_primary ON provider_keys(use
 
 // A table made before the check columns existed is widened in place, so an
 // existing data/app.db keeps its rows.
-for (const [column, type] of [['model', 'TEXT'], ['checked_at', 'TEXT'], ['check_status', 'TEXT'], ['check_detail', 'TEXT']]) {
+for (const [column, type] of [['model', 'TEXT'], ['checked_at', 'TEXT'], ['check_status', 'TEXT'], ['check_detail', 'TEXT'], ['key_guess', 'TEXT']]) {
   if (!db.prepare('PRAGMA table_info(provider_keys)').all().some((c) => c.name === column)) {
     db.exec(`ALTER TABLE provider_keys ADD COLUMN ${column} ${type}`);
   }
@@ -98,6 +99,33 @@ function decrypt(userId, payload) {
   decipher.setAuthTag(Buffer.from(tag, 'base64url'));
   return Buffer.concat([decipher.update(Buffer.from(body, 'base64url')), decipher.final()]).toString('utf8');
 }
+
+/* ---------- provider hint ---------- */
+
+const KEY_PREFIXES = [
+  ['nvapi-', 'nvidia'], ['sk-ant-', 'anthropic'], ['sk-or-', 'openrouter'],
+  ['sk-proj-', 'openai'], ['sk-', 'openai'], ['AIza', 'google'],
+];
+
+/** The provider a key looks like it belongs to, or '' when the shape is unknown. */
+function guessProvider(secret) {
+  const text = String(secret ?? '').trim();
+  for (const [prefix, provider] of KEY_PREFIXES) if (text.startsWith(prefix)) return provider;
+  return '';
+}
+
+/** Fills the safe provider hint for rows saved before the column existed. */
+export function backfillKeyGuesses() {
+  const rows = db.prepare('SELECT id, user_id, key_enc FROM provider_keys WHERE key_guess IS NULL').all();
+  for (const row of rows) {
+    try {
+      const guess = guessProvider(decrypt(row.user_id, row.key_enc));
+      db.prepare('UPDATE provider_keys SET key_guess = ? WHERE id = ?').run(guess, row.id);
+    } catch { /* leave null when this secret cannot read the saved key */ }
+  }
+}
+
+backfillKeyGuesses();
 
 /* ---------- input ---------- */
 
@@ -151,6 +179,7 @@ function publicKey(row) {
     checkStatus: row.check_status ?? null,
     checkDetail: row.check_detail ?? null,
     checkedAt: row.checked_at ?? null,
+    providerGuess: row.key_guess || null,
   };
 }
 
@@ -183,10 +212,10 @@ export function addKey(userId, { provider, label, key, model }) {
     throw new HttpError(409, 'That key is already saved');
   }
 
-  db.prepare(`INSERT INTO provider_keys (id, user_id, provider, label, key_enc, key_hint, key_hash, model, is_primary, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+  db.prepare(`INSERT INTO provider_keys (id, user_id, provider, label, key_enc, key_hint, key_hash, model, is_primary, created_at, key_guess)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
     `key-${randomUUID()}`, userId, providerId, cleanLabel, encrypt(userId, secret),
-    secret.slice(-4), hash, cleanModel, count === 0 ? 1 : 0, NOW(),
+    secret.slice(-4), hash, cleanModel, count === 0 ? 1 : 0, NOW(), guessProvider(secret),
   );
 }
 

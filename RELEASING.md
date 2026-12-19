@@ -17,9 +17,17 @@ your private key.
 
 ## For each release
 
-1. Raise the version in three files, all to the same number:
+1. Run the release check:
+
+   ```bash
+   npm run release:check
+   ```
+
+   This runs the server tests and the browser smoke test. Do not build a release
+   if either one fails.
+2. Raise the version in three files, all to the same number:
    `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`.
-2. Build a signed installer. In Git Bash:
+3. Build a signed installer. In Git Bash:
 
    ```bash
    export TAURI_SIGNING_PRIVATE_KEY="$USERPROFILE/.tauri/mr-taskfield.key"
@@ -31,7 +39,7 @@ your private key.
    and a `.sig` file next to it. The `.sig` is the proof that you made the installer.
    For a Windows-signed installer, use `npm run desktop:release-signed` instead
    (see "Windows code signing" below).
-3. Make the feed file. The script refuses to run without the installer and the
+4. Make the feed file. The script refuses to run without the installer and the
    signature:
 
    ```bash
@@ -41,7 +49,7 @@ your private key.
    It writes `release/latest.json`. It also copies the installer and `.sig`
    without spaces in their names (`Mr.TaskField_...`), because GitHub changes
    spaces to dots in file names it uploads.
-4. Publish. The script prints the exact command:
+5. Publish. The script prints the exact command:
 
    ```bash
    gh release create v0.0.2 "release/Mr.TaskField_0.0.2_x64-setup.exe" \

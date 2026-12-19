@@ -1,13 +1,13 @@
-import { db, getState, tx, HttpError, fieldShare } from './db.js';
+import { db, getState, tx, HttpError, fieldShare, fieldEmoji } from './db.js';
 
 /*
  * One file in, one file out.
  *
  * The export is a plain JSON picture of one account: fields, tasks, steps,
- * notes and dependency links. The import writes those rows back, and leaves
- * anything that is already there alone. It goes through the same tables as a
- * normal write, so the sync triggers record every imported field and task and
- * the other devices learn about them on their next pull.
+ * notes and dependency links. The default import writes those rows back, and
+ * leaves anything that is already there alone. Replace mode hides the current
+ * rows with tombstones first, then puts the backup rows in their place, so a
+ * deleted task or an older version can come back on every device.
  */
 
 const APP = 'Mr. TaskField';
@@ -35,7 +35,7 @@ const stamp = (value) => {
   return date && !Number.isNaN(date.getTime()) ? date.toISOString() : new Date().toISOString();
 };
 
-export function importBackup(raw, userId) {
+export function importBackup(raw, userId, { replace = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new HttpError(400, 'That file is not a backup');
   }
@@ -58,8 +58,8 @@ export function importBackup(raw, userId) {
     const ownField = db.prepare('SELECT 1 FROM fields WHERE id = ? AND user_id = ?');
     const ownTask = db.prepare('SELECT 1 FROM tasks WHERE id = ? AND user_id = ?');
 
-    const insertField = db.prepare(`INSERT INTO fields (id, user_id, name, description, color, priority_urgency, created_at, updated_at, rev)
-      VALUES (?,?,?,?,?,?,?,?,?)`);
+    const insertField = db.prepare(`INSERT INTO fields (id, user_id, name, description, color, emoji, priority_urgency, created_at, updated_at, rev)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`);
     const insertTask = db.prepare(`INSERT INTO tasks (id, user_id, field_id, title, description, urgency, value, interest,
       influence, goal_horizon, duration, duration_source, completed_at, series_id, repeat_frequency, repeat_interval,
       due_at, reminder_mode, reminder_at, reminded_at, skipped_at, resume_due_at, created_at, updated_at, rev)
@@ -70,13 +70,46 @@ export function importBackup(raw, userId) {
     const insertNote = db.prepare(`INSERT INTO task_notes (id, task_id, body, created_at, promoted_task_id, promoted_step_id, refined_at)
       VALUES (?,?,?,?,?,?,?)`);
 
+    if (replace) {
+      // Hide every live row with tombstones first, so other devices remove them on
+      // their next pull. Backup rows with the same id are then revived below.
+      const gone = new Date().toISOString();
+      db.prepare('UPDATE tasks SET deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE user_id = ? AND deleted_at IS NULL')
+        .run(gone, gone, userId);
+      db.prepare('UPDATE fields SET deleted_at = ?, updated_at = ?, rev = rev + 1 WHERE user_id = ? AND deleted_at IS NULL')
+        .run(gone, gone, userId);
+      db.prepare('DELETE FROM task_steps WHERE task_id IN (SELECT id FROM tasks WHERE user_id = ?)').run(userId);
+      db.prepare('DELETE FROM task_notes WHERE task_id IN (SELECT id FROM tasks WHERE user_id = ?)').run(userId);
+      db.prepare(`DELETE FROM task_dependencies
+        WHERE task_id IN (SELECT id FROM tasks WHERE user_id = ?)
+           OR depends_on_task_id IN (SELECT id FROM tasks WHERE user_id = ?)`).run(userId, userId);
+    }
+
+    const updateField = replace
+      ? db.prepare(`UPDATE fields SET name = ?, description = ?, color = ?, emoji = ?, priority_urgency = ?, created_at = ?, updated_at = ?, deleted_at = NULL, rev = rev + 1
+          WHERE id = ? AND user_id = ?`)
+      : null;
+    const updateTask = replace
+      ? db.prepare(`UPDATE tasks SET field_id = ?, title = ?, description = ?, urgency = ?, value = ?, interest = ?, influence = ?,
+          goal_horizon = ?, duration = ?, duration_source = ?, completed_at = ?, series_id = ?, repeat_frequency = ?, repeat_interval = ?,
+          due_at = ?, reminder_mode = ?, reminder_at = ?, reminded_at = ?, skipped_at = ?, resume_due_at = ?, created_at = ?, updated_at = ?,
+          deleted_at = NULL, rev = rev + 1 WHERE id = ? AND user_id = ?`)
+      : null;
+    const anyField = replace ? db.prepare('SELECT user_id FROM fields WHERE id = ?') : null;
+    const anyTask = replace ? db.prepare('SELECT user_id FROM tasks WHERE id = ?') : null;
+
     for (const f of fields) {
       const id = text(f?.id);
       const name = text(f?.name);
-      if (!id || !name || hasField.get(id)) { counts.skipped += 1; continue; }
+      if (!id || !name) { counts.skipped += 1; continue; }
+      const existing = replace ? anyField.get(id) : null;
+      if (existing && existing.user_id !== userId) { counts.skipped += 1; continue; }
+      if (!replace && hasField.get(id)) { counts.skipped += 1; continue; }
       const created = stamp(f.createdAt);
-      insertField.run(id, userId, name, text(f.description), text(f.color),
-        fieldShare(f.priorityUrgency), created, stamp(f.updatedAt ?? f.createdAt), 1);
+      const args = [name, text(f.description), text(f.color), fieldEmoji(f.emoji), fieldShare(f.priorityUrgency),
+        created, stamp(f.updatedAt ?? f.createdAt)];
+      if (replace && existing) updateField.run(...args, id, userId);
+      else insertField.run(id, userId, ...args, 1);
       seenField.add(id);
       counts.fields += 1;
     }
@@ -85,10 +118,13 @@ export function importBackup(raw, userId) {
       const id = text(t?.id);
       const fieldId = text(t?.fieldId);
       const title = text(t?.title);
-      if (!id || !fieldId || !title || hasTask.get(id)) { counts.skipped += 1; continue; }
-      if (!seenField.has(fieldId) && !ownField.get(fieldId, userId)) { counts.skipped += 1; continue; }
-      insertTask.run(
-        id, userId, fieldId, title, text(t.description),
+      if (!id || !fieldId || !title) { counts.skipped += 1; continue; }
+      const existing = replace ? anyTask.get(id) : null;
+      if (existing && existing.user_id !== userId) { counts.skipped += 1; continue; }
+      if (!replace && hasTask.get(id)) { counts.skipped += 1; continue; }
+      if (!seenField.has(fieldId) && (replace || !ownField.get(fieldId, userId))) { counts.skipped += 1; continue; }
+      const args = [
+        fieldId, title, text(t.description),
         whole(t.urgency), whole(t.value), whole(t.interest), whole(t.influence),
         text(t.goalHorizon) || 'short_term', whole(t.duration), text(t.durationSource) || 'manual',
         t.completedAt ? stamp(t.completedAt) : null, text(t.seriesId),
@@ -96,13 +132,23 @@ export function importBackup(raw, userId) {
         t.dueAt ? stamp(t.dueAt) : null, text(t.reminderMode) || 'off',
         t.reminderAt ? stamp(t.reminderAt) : null, t.remindedAt ? stamp(t.remindedAt) : null,
         t.skippedAt ? stamp(t.skippedAt) : null, t.resumeDueAt ? stamp(t.resumeDueAt) : null,
-        stamp(t.createdAt), stamp(t.updatedAt ?? t.createdAt), 1,
-      );
+        stamp(t.createdAt), stamp(t.updatedAt ?? t.createdAt),
+      ];
+      if (replace && existing) updateTask.run(...args, id, userId);
+      else insertTask.run(id, userId, ...args, 1);
       seenTask.add(id);
       counts.tasks += 1;
     }
 
-    const known = (taskId) => seenTask.has(taskId) || !!ownTask.get(taskId, userId);
+    // Replace wipes rows before it writes. If the backup has no row this account
+    // can use, stop here. The transaction rolls the wipe back.
+    if (replace && !counts.fields && !counts.tasks) {
+      throw new HttpError(400, 'That file has no valid fields or tasks to import');
+    }
+
+    const known = replace
+      ? (taskId) => seenTask.has(taskId)
+      : (taskId) => seenTask.has(taskId) || !!ownTask.get(taskId, userId);
 
     for (const s of Array.isArray(raw.steps) ? raw.steps : []) {
       const id = text(s?.id);

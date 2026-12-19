@@ -80,7 +80,13 @@ export function toast(message, { important = false } = {}) {
 
 /** A toast with one action button, e.g. Undo after a delete. */
 export function toastAction(message, label, onAction, { important = false } = {}) {
-  toastQueue.push({ message, label, onAction, duration: toastDuration(message, { action: true, important }) });
+  // An action such as Undo must be usable at once, not after earlier messages.
+  if (currentToast) {
+    clearTimeout(toastTimer);
+    currentToast = null;
+    toastEl.hidden = true;
+  }
+  toastQueue.unshift({ message, label, onAction, duration: toastDuration(message, { action: true, important }) });
   showNextToast();
 }
 

@@ -9,6 +9,7 @@
     "start": "node server.js",
     "test": "node --test \"tests/*.test.mjs\"",
     "test:browser": "playwright test --config playwright.config.mjs",
+    "release:check": "npm test && npm run test:browser",
     "dev": "node --watch server.js",
     "desktop:prep": "node scripts/desktop-prep.mjs",
     "desktop:dev": "node scripts/desktop-prep.mjs && tauri dev",

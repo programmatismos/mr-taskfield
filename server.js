@@ -7,7 +7,7 @@ import {
   getState, createField, updateField, deleteField, createTask, updateTask,
   deleteTask, restoreTask, restoreField,   completeTask, reopenTask, moveTask, restoreTaskState, setStepDone, addNote, getTaskWithDeps,
   deleteNote, promoteNote, snoozeReminder, markReminded, resumeSeries, bulkTaskAction,
-  closeDb, withUser, LOCAL_USER, HttpError, tx,
+  closeDb, withUser, LOCAL_USER, HttpError, tx, db,
 } from './db.js';
 import {
   sendMagicLink, verifyMagicLink, sessionActor, endSession, agentActor,
@@ -23,7 +23,7 @@ import { keysSnapshot, addKey, removeKey, setPrimaryKey, setKeyModel, checkKey }
 import { sendLicenceRecoveryEmail } from './licence-email.js';
 import { sendResendEmail } from './licence-helpers.js';
 import { startExpiryReminders, expiryReminderDays } from './licence-reminders.js';
-import { draftFor } from './ai.js';
+import { draftFor, applyAiChanges } from './ai.js';
 import { exportBackup, importBackup, backupFile } from './backup.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -349,6 +349,25 @@ function requireAgent(actor) {
 }
 
 const routes = [
+  ['GET', /^\/api\/buy$/, async (req, res) => {
+    if (adminPortal && typeof adminPortal.buyOffer === 'function') return send(res, 200, adminPortal.buyOffer());
+    return send(res, 200, {
+      enabled: false, price: buyConfig.price, currency: buyConfig.currency,
+      seats: buyConfig.seats, termDays: buyConfig.termDays,
+    });
+  }],
+  ['POST', /^\/api\/buy\/checkout$/, async (req, res) => {
+    if (!adminPortal) throw new HttpError(503, 'Buying is not open right now. Try again later.');
+    const body = await readBody(req);
+    const origin = publicOrigin(req);
+    const result = await adminPortal.createPublicCheckout({
+      email: body?.email,
+      name: body?.name,
+      ip: callerIp(req),
+      successUrl: origin ? `${origin}/buy?paid=1` : null,
+    });
+    return send(res, 200, { ok: true, ...result });
+  }],
   ['POST', /^\/api\/auth\/magic-link$/, async (req, res) => {
     const body = await readBody(req);
     const origin = publicOrigin(req);
@@ -601,6 +620,12 @@ const routes = [
     const body = await readBody(req);
     return send(res, 200, await draftFor(actor.userId, body));
   }],
+  // Every ticked Ask AI change lands in one transaction: all of them or none.
+  ['POST', /^\/api\/ai\/apply$/, async (req, res) => {
+    const body = await readBody(req);
+    const applied = applyAiChanges(body);
+    return send(res, 200, { ok: true, applied });
+  }],
 
   // A signed-in account's priority weights ride along with the state, so every
   // device scores the same way. Signed out, the browser keeps its own copy.
@@ -675,13 +700,13 @@ const routes = [
   }],
   ['POST', /^\/api\/import$/, async (req, res, _params, actor) => {
     const body = await readBody(req);
-    const result = importBackup(body.data ?? body, actor.userId);
+    const result = importBackup(body.data ?? body, actor.userId, { replace: body.replace === true });
     return send(res, 200, { ...getState(), imported: result });
   }],
   ['POST', /^\/api\/fields$/, async (req, res) => {
     const body = await readBody(req);
     if (!String(body.name ?? '').trim()) throw new HttpError(400, 'A field needs a name');
-    createField({ name: String(body.name).trim(), description: body.description, color: body.color, priorityUrgency: body.priorityUrgency });
+    createField({ name: String(body.name).trim(), description: body.description, color: body.color, emoji: body.emoji, priorityUrgency: body.priorityUrgency });
     return ok(res);
   }],
   ['PATCH', /^\/api\/fields\/([^/]+)$/, async (req, res, [id]) => {
@@ -834,7 +859,7 @@ const routes = [
     requireAgent(actor);
     const body = await readBody(req);
     if (!String(body.name ?? '').trim()) throw new HttpError(400, 'A field needs a name');
-    const id = createField({ name: String(body.name).trim(), description: body.description, color: body.color, priorityUrgency: body.priorityUrgency });
+    const id = createField({ name: String(body.name).trim(), description: body.description, color: body.color, emoji: body.emoji, priorityUrgency: body.priorityUrgency });
     return send(res, 201, { field: getState().fields.find((f) => f.id === id) || null });
   }],
   ['GET', /^\/api\/agent\/v1\/overview$/, async (req, res, _p, actor) => {
@@ -871,7 +896,7 @@ async function serveStatic(req, res, pathname) {
     return;
   }
   const rawRel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
-  const legalSlug = rawRel.match(/^(privacy|terms|refunds|support)(?:\.html)?\/?$/i)?.[1];
+      const legalSlug = rawRel.match(/^(privacy|terms|refunds|support|buy)(?:\.html)?\/?$/i)?.[1];
   const rel = legalSlug ? `${legalSlug.toLowerCase()}.html` : rawRel;
   const file = path.resolve(PUBLIC, rel);
   if (!file.startsWith(PUBLIC + path.sep) && file !== path.join(PUBLIC, 'index.html')) {
@@ -912,6 +937,22 @@ const polarConfig = (() => {
   const sandbox = String(process.env.POLAR_SERVER || '').trim().toLowerCase() === 'sandbox';
   const apiBase = String(process.env.POLAR_API_BASE || (sandbox ? 'https://sandbox-api.polar.sh' : 'https://api.polar.sh')).replace(/\/+$/, '');
   return { accessToken, productId, webhookSecret, successUrl, sandbox, apiBase };
+})();
+const buyConfig = (() => {
+  const num = (name, fallback) => {
+    const raw = process.env[name];
+    return raw === undefined || raw === '' ? fallback : Number(raw);
+  };
+  const price = num('BUY_PRICE', 20);
+  const currency = String(process.env.BUY_CURRENCY || 'USD').trim().toUpperCase();
+  const seats = num('BUY_SEATS', 2);
+  const termDays = num('BUY_TERM_DAYS', 365);
+  let valid = Number.isFinite(price) && price > 0 && price <= 1_000_000
+    && /^[A-Z]{3}$/.test(currency)
+    && Number.isInteger(seats) && seats >= 1 && seats <= 100
+    && Number.isInteger(termDays) && termDays >= 1 && termDays <= 3650;
+  if (!valid) console.warn('[buy] BUY_PRICE, BUY_CURRENCY, BUY_SEATS or BUY_TERM_DAYS is not valid; the Buy page is off');
+  return { valid, price: Number.isFinite(price) ? price : 20, currency: /^[A-Z]{3}$/.test(currency) ? currency : 'USD', seats: Number.isInteger(seats) ? seats : 2, termDays: Number.isInteger(termDays) ? termDays : 365 };
 })();
 const polarTouched = Boolean(polarConfig.accessToken || polarConfig.productId || polarConfig.webhookSecret);
 if (polarTouched) {
@@ -970,8 +1011,15 @@ if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
         isHttps: requestIsHttps,
         polar: polarConfig,
         email: emailConfig,
+        buy: buyConfig,
       });
       console.log('[admin] Admin portal is on');
+      const buyOffer = adminPortal.buyOffer?.();
+      if (buyOffer?.enabled) {
+        console.log(`[buy] Public Buy page is on (${buyOffer.seats} seats, ${buyOffer.price} ${buyOffer.currency}, ${buyOffer.termDays} days)`);
+      } else {
+        console.log('[buy] Public Buy page is off. It needs Polar checkout, the Polar webhook, Resend email and valid BUY_* values.');
+      }
     } catch (err) {
       console.error(`[admin] Admin portal is off: ${err.message}`);
     }
@@ -981,6 +1029,24 @@ if (process.env.ADMIN_PATH || process.env.ADMIN_PASSWORD) {
 async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || HOST}`);
   const pathname = url.pathname;
+
+  if (pathname === '/health') {
+    if (req.method !== 'GET') {
+      res.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', allow: 'GET' })
+        .end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
+      return;
+    }
+    try {
+      // Read the schema, not only the connection, so a closed or broken database fails here.
+      const row = db.prepare('SELECT 1 AS ok FROM sqlite_master LIMIT 1').get();
+      if (!row || Number(row.ok) !== 1) throw new Error('Database check returned no answer');
+      send(res, 200, { ok: true, status: 'up', database: 'ok', version: APP_VERSION });
+    } catch (err) {
+      console.error(`[health] Database check failed: ${err.message}`);
+      send(res, 503, { ok: false, status: 'down', database: 'down', version: APP_VERSION });
+    }
+    return;
+  }
 
   if (adminPortal && await adminPortal.handle(req, res, pathname)) return;
   if (adminPortal && await adminPortal.handleWebhook(req, res, pathname)) return;

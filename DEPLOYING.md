@@ -113,6 +113,14 @@ POLAR_PRODUCT_ID=prod_...
 POLAR_WEBHOOK_SECRET=whsec_...
 POLAR_SUCCESS_URL=https://tasks.example.com/
 
+# Public Buy page at https://tasks.example.com/buy
+BUY_PRICE=20
+BUY_CURRENCY=USD
+BUY_SEATS=2
+BUY_TERM_DAYS=365
+# Shows an Open checkout / Buy link in Settings -> Licence
+CHECKOUT_URL=https://tasks.example.com/buy
+
 # Resend
 RESEND_API_KEY=re_...
 MAIL_FROM=Mr. TaskField <licences@example.com>
@@ -377,12 +385,33 @@ sudo systemctl restart mr-taskfield
 sudo journalctl -u mr-taskfield -n 50 --no-pager
 ```
 
+## 7. Monitor with /health
+
+`GET /health` is a public check that needs no sign-in. It runs a small
+database query on each request. Point your monitoring tool or uptime checker
+at `https://tasks.example.com/health`.
+
+- `200` and `"status":"up"`: the server is up and the database answers.
+- `503` and `"status":"down"`: the server is up but the database check failed.
+  Check `sudo journalctl -u mr-taskfield -n 50 --no-pager` for
+  `[health] Database check failed`, then check free disk space and the database
+  file in `/var/lib/mr-taskfield`.
+
+The response has `Cache-Control: no-store`, so proxies do not cache it. Alert
+when the status is not `200`. From the server you can test it with:
+
+```bash
+curl -i https://tasks.example.com/health
+```
+
 ## Before public customer launch
 
 - Keep `PUBLIC_URL` set to the public HTTPS address. Sign-in is off without it.
 - Verify your sending domain in Resend and set `RESEND_API_KEY` and `MAIL_FROM`.
   In production, sign-in links and licence emails are sent through Resend.
 - Create the production Polar product, token and webhook endpoint.
+- Check the startup log for `[buy] Public Buy page is on`. Open `/buy`, pay in
+  Polar sandbox first, and check that the key arrives by email.
 - Send a real test email and open its sign-in link. Check that the session cookie
   has the `Secure` flag.
 - Test one full backup restore and keep the backup copy offsite.

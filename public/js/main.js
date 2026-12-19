@@ -2,14 +2,14 @@ import './errors.js';
 import { icon, ATTRS } from './icons.js';
 import {
   store, load, api, taskOf, emptyFilters, clearChip, SORT_ORDERS, SORT_GROUPS, fieldOwnShare,
-  DEFAULT_SORT, HORIZONS, sortLabel, dependsOnOf, dependentsOf, reminderInfo, viewByKey,
+  DEFAULT_SORT, HORIZONS, sortLabel, dependsOnOf, dependentsOf, reminderInfo, viewByKey, stepProgress,
   auth, loadAuth, authApi, account, loadAccount, accountApi,
-  keys, loadKeys, keysApi, agentTokens, loadAgentTokens, agentTokensApi,
+  keys, loadKeys, keysApi, keyProviderWarning, modelProviderWarning, agentTokens, loadAgentTokens, agentTokensApi,
   clientErrors, loadClientErrors, clearClientErrors, appVersionLabel,
   priorityWeights, savePriorityWeights, DEFAULT_PRIORITY_WEIGHTS, prefsApi, reconcileWeightsOwner,
 } from './store.js';
 import { esc, toast, handleEscape, openPopover, mountTips, openDialog } from './ui.js';
-import { sidebarHtml, fieldPageHtml, allTasksPageHtml, fieldsPageHtml, timelinePageHtml, timelineGroupsHtml, rowsRegionHtml, computeRows, visibleRows, ROWS_PAGE, TIMELINE_PAGE, bottomNavHtml, graphPageHtml } from './views.js';
+import { sidebarHtml, fieldPageHtml, allTasksPageHtml, fieldsPageHtml, timelinePageHtml, timelineGroupsHtml, rowsRegionHtml, computeRows, visibleRows, ROWS_PAGE, TIMELINE_PAGE, bottomNavHtml, graphPageHtml, markFirstRunDone } from './views.js';
 import { bindGraph } from './graph.js';
 import { offerTaskUndo, offerFieldUndo, captureTasks, offerStateUndo, offerBulkDeleteUndo } from './undo.js';
 import { openFieldEditor, openMoveCopy, openDependencyPicker, confirmAction, confirmAsync } from './dialogs.js';
@@ -18,7 +18,7 @@ import {
   startForm, taskFormHtml, bindForm, form, formIsDirty, saveForm, confirmDiscard,
 } from './task-form.js';
 import { openPalette } from './palette.js';
-import { syncNow, sync, syncSummary, clearSyncNotices } from './sync.js';
+import { syncNow, sync, syncSummary, clearSyncNotices, applyPendingChanges } from './sync.js';
 import { initTheme, applyTheme } from './theme.js';
 import { initReminders, openRemindersPanel } from './reminders.js';
 import { reissueSignOutText, reissueBanner as reissueBannerHtml, reissueLicenceStatus } from './reissue.js';
@@ -559,15 +559,81 @@ function syncPanel() {
     ? `<div class="small warn" style="margin-bottom:8px">Signed out ${seatNotice.count} device${seatNotice.count === 1 ? '' : 's'} when the account dropped to ${seats} device seat${seats === 1 ? '' : 's'}: ${esc(deviceNames(seatNotice.devices))}. Each can sign in again once a seat is free.</div>`
     : '';
   const signedOutRows = account.loaded ? account.devices.filter((d) => d.revokedAt).length : 0;
+  const planSeats = account.plan?.seats ?? 1;
+  const planLine = account.loaded
+    ? `<div class="small muted" style="margin:8px 0">Current plan: <b>${esc(account.plan?.name || 'Free')}</b> — ${account.seatsUsed} of ${planSeats} device seat${planSeats === 1 ? '' : 's'} used. When a licence ends, the account returns to Free with 1 device seat and extra devices are signed out. <button class="link-btn" data-action="settings-tab" data-tab="license">Licence and renewal</button></div>`
+    : '';
 
   return syncCard + card('Devices', `
-            ${notice}${droppedNotice}
+            ${notice}${droppedNotice}${planLine}
             <div class="spread" style="gap:10px">
               <span class="small muted">Revoking a device signs it out and it stops syncing.</span>
               ${others ? `<button class="btn btn-sm" data-action="revoke-other-devices">Sign out ${others} other device${others === 1 ? '' : 's'}</button>` : ''}
               ${signedOutRows ? `<button class="btn btn-sm" data-action="clear-revoked-devices">Clear ${signedOutRows} signed-out device${signedOutRows === 1 ? '' : 's'}</button>` : ''}
             </div>
             ${rows}`);
+}
+
+function licenceInfoHtml({ checkout = account.checkoutUrl, renewLink = true } = {}) {
+  const plan = account.plan || { id: 'free', name: 'Free', seats: 1 };
+  const seats = plan.seats ?? 1;
+  const used = account.seatsUsed ?? 0;
+  const renewHref = checkout || '/buy';
+  return `
+          <div class="plan-facts">
+            <div>
+              <b class="small">Your seats</b>
+              <p class="small muted" style="margin:6px 0 0"><b>${esc(plan.name)} plan:</b> ${used} of ${seats} device seat${seats === 1 ? '' : 's'} used.</p>
+              <ul class="small muted">
+                <li>Free covers 1 device.</li>
+                <li>Pro covers the seat count on your key.</li>
+                <li>A new device cannot sign in while every seat is used.</li>
+              </ul>
+            </div>
+            <div>
+              <b class="small">What a licence unlocks</b>
+              <ul class="small muted">
+                <li>More device seats. Free covers one device; a Pro key carries its own seat count.</li>
+                <li>Sign in and sync on every device those seats cover.</li>
+                <li>Your fields, tasks, notes and export stay yours if the licence ends.</li>
+              </ul>
+            </div>
+            <div>
+              <b class="small">What stays in Free mode</b>
+              <ul class="small muted">
+                <li>All your fields, tasks, steps, notes, links and reminders stay.</li>
+                <li>Sync works on one device. Export works at any time.</li>
+                <li>Free does not limit how many tasks you can add.</li>
+              </ul>
+            </div>
+            <div>
+              <b class="small">How to activate your key</b>
+              <ol class="small muted">
+                <li>Sign in to the account you want to use.</li>
+                <li>Open <b>Settings → Licence</b>.</li>
+                <li>Paste the key (it starts with <code>FT1.</code>) and click <b>Activate</b>.</li>
+              </ol>
+              <p class="small muted" style="margin:6px 0 0">The plan changes to Pro at once. One key works on one account at a time.</p>
+            </div>
+            <div>
+              <b class="small">When it expires</b>
+              <ul class="small muted">
+                <li>The account returns to Free with 1 device seat.</li>
+                <li>Extra devices are signed out. One device stays signed in.</li>
+                <li>Your fields, tasks and notes stay. Activate a new key to get Pro again.</li>
+              </ul>
+              <p class="small muted" style="margin:6px 0 0">A key with no expiry date stays active until you deactivate it or the seller revokes it.</p>
+            </div>
+            <div>
+              <b class="small">How to renew</b>
+              <ul class="small muted">
+                <li>Licences do not renew by themselves.</li>
+                <li>Buy a new key from the seller or on the <a href="/buy">Buy page</a>.</li>
+                <li>Activate the new key here. It replaces the old key.</li>
+              </ul>
+              ${renewLink ? `<a class="btn btn-sm btn-primary" href="${esc(renewHref)}" target="_blank" rel="noreferrer">${checkout ? 'Open checkout' : 'Open Buy page'}</a>` : ''}
+            </div>
+          </div>`;
 }
 
 function billingPanel() {
@@ -578,6 +644,14 @@ function billingPanel() {
   const licence = account.license;
   const badge = (id) => (plan.id === id ? '<span class="tag">Current</span>' : '');
   const checkout = account.checkoutUrl;
+  const licenceLine = licence
+    ? (licence.expired
+      ? `Expired on ${esc(shortDate(licence.expiresAt))} — your account is on Free.`
+      : `${licence.seats} seat${licence.seats === 1 ? '' : 's'} · ${licence.expiresAt ? `active until ${esc(shortDate(licence.expiresAt))}` : 'active with no expiry'}`)
+    : account.reissueNotice ? 'Key replaced — activate the new key to keep Pro.' : 'No licence activated — your account is on Free.';
+  const nextStep = checkout
+    ? 'Checkout shows the price before you pay. After payment, you will get a licence key by email or from the seller. Then open <b>Settings → Licence</b>, paste the key and click <b>Activate</b>.'
+    : 'Checkout is not connected in this build. Get a licence key from the seller, then open the <b>Licence</b> tab, paste the key and click <b>Activate</b>.';
 
   return card('Billing', `
           <span class="small muted">Every plan has a device limit, checked at sign-in: Free covers one device, and a licence covers the seats it carries. A new device cannot sign in while every seat is taken.</span>
@@ -586,26 +660,28 @@ function billingPanel() {
               <div class="spread"><b>Free</b>${badge('free')}</div>
               <ul class="small muted">
                 <li>One account, one device seat</li>
-                <li>Sign a second device in by signing the first out</li>
+                <li>Sync your work on that device</li>
+                <li>Sign in on a second device by signing the first out</li>
               </ul>
             </div>
             <div class="plan-card${plan.id === 'pro' ? ' current' : ''}">
               <div class="spread"><b>Pro</b>${badge('pro')}</div>
               <ul class="small muted">
-                <li>${plan.id === 'pro' ? `${plan.seats} device seats` : 'Licence-bound device seats'}</li>
-                <li>Sync for the licence term; renewal optional</li>
+                <li>${plan.id === 'pro' ? `${plan.seats} device seat${plan.seats === 1 ? '' : 's'}` : 'More device seats, set by the key'}</li>
+                <li>Sign in and sync on every device the seats cover</li>
+                <li>Renewal is optional — activate a new key when it ends</li>
               </ul>
             </div>
           </div>
           <div class="spread" style="margin-top:12px;gap:10px">
-            <span class="small muted">${licence
-              ? `${licence.expired ? 'Expired' : 'Active'} · ${licence.seats} seat${licence.seats === 1 ? '' : 's'} · ${licence.expiresAt ? `until ${esc(shortDate(licence.expiresAt))}` : 'no expiry'}`
-              : account.reissueNotice ? 'Key replaced — activate the new key to keep Pro.' : 'No licence activated.'}</span>
-            ${checkout
-              ? `<a class="btn btn-sm btn-primary" href="${esc(checkout)}" target="_blank" rel="noreferrer">Open checkout</a>`
-              : '<button class="btn btn-sm" data-action="settings-tab" data-tab="license">Activate a licence</button>'}
+            <span class="small muted">${licenceLine}</span>
+            <span class="inline" style="gap:8px;flex-wrap:wrap">
+              ${checkout ? `<a class="btn btn-sm btn-primary" href="${esc(checkout)}" target="_blank" rel="noreferrer">Open checkout</a>` : ''}
+              <button class="btn btn-sm${checkout ? '' : ' btn-primary'}" data-action="settings-tab" data-tab="license">${checkout ? 'Activate a key' : 'Go to Licence'}</button>
+            </span>
           </div>
-          ${checkout ? '' : '<span class="small muted">Checkout is not connected in this build: purchases happen on the store page and the key it issues is activated on the Licence tab.</span>'}`);
+          <p class="small muted" style="margin:8px 0 0">${nextStep}</p>
+          ${licenceInfoHtml({ checkout, renewLink: false })}`);
 }
 
 function licensePanel() {
@@ -622,25 +698,99 @@ function licensePanel() {
             <div class="spread"><span class="small">Seats</span><span class="small">${account.seatsUsed} of ${licence.seats} used</span></div>
             <div class="spread"><span class="small">Expires</span><span class="small">${licence.expiresAt ? esc(shortDate(licence.expiresAt)) : 'Never'}</span></div>
             <div class="spread"><span class="small">Key</span><span class="small muted">…${esc(licence.hint)}</span></div>
-            ${licence.expired ? '<span class="small warn">This licence has expired; the account is back on Free.</span>' : ''}
           </div>`;
+  const expiryNote = licence
+    ? (licence.expired
+      ? `<span class="small warn">This licence expired on ${esc(shortDate(licence.expiresAt))}. The account is back on Free with 1 device seat. Extra devices were signed out. Your fields, tasks and notes stay. Activate a new key to get Pro again.</span>`
+      : `<span class="small muted">${licence.expiresAt
+        ? `This licence is active until ${esc(shortDate(licence.expiresAt))}. When it expires, the account returns to Free with 1 device seat. Extra devices are signed out and one device stays signed in. Your work stays. Activate a new key to keep Pro.`
+        : 'This key has no expiry date. It stays active until you deactivate it or the seller revokes it.'}</span>`)
+    : '';
 
   const email = account.profile?.email || auth.user?.email || 'your account email';
-  return card('Licence', `
+      return card('Licence', `
           <form class="stack" style="gap:8px" data-action="activate-license">
             <label class="small" for="license-key">Licence key</label>
             <div class="spread" style="gap:8px">
               <input id="license-key" name="key" required autocomplete="off" spellcheck="false" placeholder="FT1.…" style="flex:1">
               <button class="btn btn-sm btn-primary" type="submit">Activate</button>
             </div>
-            <span class="small muted">The key is checked on the server and stored as a hash; activating a new key replaces the old one.</span>
+            <span class="small muted">Paste the full key, starting with FT1. The key is checked on the server. One key works on one account at a time, and activating a new key replaces the old one.</span>
           </form>
           <div style="margin-top:8px">${status}</div>
+          ${expiryNote ? `<div style="margin-top:8px">${expiryNote}</div>` : ''}
+          ${licenceInfoHtml({ checkout: account.checkoutUrl })}
           <div class="spread" style="margin-top:10px"><span class="small muted">Need the key again? Email it to ${esc(email)}.</span><button class="btn btn-sm" data-action="email-license">Send my licence key</button></div>
           ${licence ? '<div class="spread" style="margin-top:10px"><span class="small muted">Deactivating frees the key for another account.</span><button class="btn btn-sm" data-action="deactivate-license">Deactivate</button></div>' : ''}`);
 }
 
 const defaultModelOf = (providerId) => keys.providers.find((p) => p.id === providerId)?.defaultModel || '';
+
+// Keeps the inline warning beside the API key box in step with the chosen provider.
+function updateKeyProviderWarning(form) {
+  if (!form) return;
+  const warning = keyProviderWarning(
+    form.querySelector('[name="provider"]')?.value,
+    form.querySelector('[name="key"]')?.value,
+  );
+  const el = form.querySelector('#key-provider-warning');
+  if (!el) return;
+  el.textContent = warning;
+  el.hidden = !warning;
+}
+
+// A key that looks like another provider's gets a 401, so stop the save and explain.
+function keyMatchesProvider(form) {
+  const warning = keyProviderWarning(
+    form.querySelector('[name="provider"]')?.value,
+    form.querySelector('[name="key"]')?.value,
+  );
+  if (!warning) return true;
+  updateKeyProviderWarning(form);
+  form.querySelector('[name="provider"]')?.focus();
+  toast('Choose the provider that matches this key');
+  return false;
+}
+
+// Provider for a model form: the add form reads the select; a saved row carries its own.
+function modelFormProvider(form) {
+  return form?.dataset.action === 'add-key'
+    ? form.querySelector('[name="provider"]')?.value
+    : form?.dataset.provider;
+}
+
+function modelWarningEl(form) {
+  return form?.dataset.action === 'add-key'
+    ? form.querySelector('#key-model-warning')
+    : form?.parentElement?.querySelector('[data-model-warning]');
+}
+
+// Keeps the inline warning beside the model box in step with the provider and name.
+function updateModelWarning(form) {
+  const el = modelWarningEl(form);
+  if (!el) return;
+  const warning = modelProviderWarning(modelFormProvider(form), form.querySelector('[name="model"]')?.value);
+  el.textContent = warning;
+  el.hidden = !warning;
+}
+
+// A model that looks like another provider's gets a 404, so stop the save and explain.
+function modelMatchesProvider(form) {
+  const warning = modelProviderWarning(modelFormProvider(form), form.querySelector('[name="model"]')?.value);
+  if (!warning) return true;
+  updateModelWarning(form);
+  form.querySelector('[name="model"]')?.focus();
+  toast('Choose a model that matches the provider');
+  return false;
+}
+
+// A key saved under the wrong provider is flagged in the list, using the safe hint kept by the server.
+function keyProviderGuessLine(k) {
+  const guessed = k.providerGuess;
+  if (!guessed || guessed === k.provider || k.provider === 'custom') return '';
+  const right = keys.providers.find((p) => p.id === guessed)?.name || guessed;
+  return `<div class="small warn">This key looks like it belongs to ${esc(right)}, but it is saved under ${esc(k.providerName)}. Remove it and add it again under ${esc(right)}, or the provider will refuse the key (401).</div>`;
+}
 
 // One line for the last provider check, so the result is in the list itself.
 function keyCheckLine(k) {
@@ -663,12 +813,14 @@ function keysPanel() {
                 <div class="device-main">
                   <div class="small">${esc(k.providerName)}${k.label ? ` · ${esc(k.label)}` : ''}${k.primary ? ' <span class="tag">Primary</span>' : ''}</div>
                   <div class="small muted">…${esc(k.hint)} · added ${esc(shortDate(k.createdAt))}${k.lastUsedAt ? ` · last used ${esc(shortDate(k.lastUsedAt))}` : ''}</div>
+                  ${keyProviderGuessLine(k)}
                   ${keyCheckLine(k)}
-                  <form class="spread" style="gap:6px;margin-top:6px" data-action="key-model" data-id="${esc(k.id)}">
+                  <form class="spread" style="gap:6px;margin-top:6px" data-action="key-model" data-id="${esc(k.id)}" data-provider="${esc(k.provider)}">
                     <span class="small muted" style="flex:none">Model</span>
                     <input name="model" value="${esc(k.model || '')}" maxlength="80" spellcheck="false" autocomplete="off" aria-label="Model for ${esc(k.providerName)}${k.label ? ` ${esc(k.label)}` : ''}" placeholder="${esc(defaultModelOf(k.provider) || 'The provider default')}" style="flex:1;min-width:0">
                     <button class="btn btn-sm" type="submit">Save</button>
                   </form>
+                  <span class="small warn" data-model-warning role="status" hidden></span>
                 </div>
                 <button class="btn btn-sm" data-action="key-check" data-id="${esc(k.id)}"${keyChecking === k.id ? ' disabled' : ''}>${keyChecking === k.id ? 'Checking…' : 'Check'}</button>
                 ${k.primary ? '' : `<button class="btn btn-sm" data-action="key-primary" data-id="${esc(k.id)}">Make primary</button>`}
@@ -692,12 +844,14 @@ function keysPanel() {
             <div>
               <label class="small" for="key-model">Model</label>
               <input id="key-model" name="model" maxlength="80" spellcheck="false" autocomplete="off" value="${esc(defaultModelOf(keys.providers[0]?.id))}" placeholder="The provider default" style="width:100%">
+              <span class="small warn" id="key-model-warning" data-model-warning role="status" hidden></span>
             </div>
             <label class="small" for="key-secret">API key</label>
             <div class="spread" style="gap:8px">
               <input id="key-secret" name="key" type="password" required autocomplete="off" spellcheck="false" placeholder="sk-…" style="flex:1">
               <button class="btn btn-sm btn-primary" type="submit">Add key</button>
             </div>
+            <span class="small warn" id="key-provider-warning" role="status" hidden></span>
             <span class="small muted">The key is encrypted on the server and is never sent back; only the last four characters are shown.${auth.signedIn ? ' A key belongs to your account and follows it to every device.' : ' In local mode these keys belong to this install.'}</span>
             <span class="small muted">The model starts at the provider's default. Change it if your account cannot use that model; a model name cannot contain spaces.</span>
           </form>
@@ -879,17 +1033,19 @@ function ownMixList() {
 function backupPanel() {
   const file = store.dataFile || 'data/app.db';
   return card('Backup', `
-          <p class="small muted" style="margin:0 0 10px">Export writes every field, task, step, note and link to one JSON file. Import adds the rows in that file and keeps what you have now. A row whose id is already here is skipped, so the same file can be imported twice.</p>
+          <p class="small muted" style="margin:0 0 10px">Export writes every field, task, step, note and link to one JSON file. Import adds the rows in that file and keeps what you have now. A row whose id is already here is skipped, so the same file can be imported twice. Replace current data removes what you have now first, so a deleted task or an older version can come back.</p>
           <div class="inline" style="gap:8px;flex-wrap:wrap">
             <button class="btn btn-sm" data-action="export-data">Export to a file</button>
             <button class="btn btn-sm" data-action="import-data">Import from a file</button>
+            <button class="btn btn-sm btn-danger" data-action="import-replace-data">Replace current data…</button>
             <input type="file" accept="application/json,.json" data-import-file hidden>
+            <input type="file" accept="application/json,.json" data-import-replace-file hidden>
           </div>
           <p class="small muted" style="margin:12px 0 0;overflow-wrap:anywhere">Everything lives in one SQLite file: <code>${esc(file)}</code>. Copying it while the app is stopped is a full backup. Export is the safer way while the app runs.</p>`);
 }
 
 /** Reads the picked file, then asks before it writes anything. */
-async function startImport(file) {
+async function startImport(file, { replace = false } = {}) {
   if (!file) return;
   let data;
   try {
@@ -905,16 +1061,20 @@ async function startImport(file) {
     return;
   }
   confirmAction({
-    title: 'Import this backup?',
-    body: `${esc(file.name)} holds ${fields} field${fields === 1 ? '' : 's'} and ${tasks} task${tasks === 1 ? '' : 's'}. They are added to what you have now. A row that is already here is skipped.`,
-    confirmLabel: 'Import',
-    danger: false,
+    title: replace ? 'Replace current data with this backup?' : 'Import this backup?',
+    body: replace
+      ? `${esc(file.name)} holds ${fields} field${fields === 1 ? '' : 's'} and ${tasks} task${tasks === 1 ? '' : 's'}. <b>This removes every field, task, step, note and link you have now, and puts the backup in their place.</b> Deleted tasks in the backup come back. Edits and newer changes not in the backup go away. Other signed-in devices lose them on their next sync. This cannot be undone, so export a backup of your current data first if you may need it.`
+      : `${esc(file.name)} holds ${fields} field${fields === 1 ? '' : 's'} and ${tasks} task${tasks === 1 ? '' : 's'}. They are added to what you have now. A row that is already here is skipped.`,
+    confirmLabel: replace ? 'Replace current data' : 'Import',
+    danger: replace,
     onConfirm: async () => {
       try {
-        const out = await api.importData(data);
+        const out = await api.importData(data, { replace });
         const got = out.imported || {};
         render();
-        toast(`Imported ${got.fields ?? 0} field${got.fields === 1 ? '' : 's'} and ${got.tasks ?? 0} task${got.tasks === 1 ? '' : 's'}`);
+        toast(replace
+          ? `Replaced your data with ${got.fields ?? 0} field${got.fields === 1 ? '' : 's'} and ${got.tasks ?? 0} task${got.tasks === 1 ? '' : 's'}`
+          : `Imported ${got.fields ?? 0} field${got.fields === 1 ? '' : 's'} and ${got.tasks ?? 0} task${got.tasks === 1 ? '' : 's'}`);
       } catch (err) {
         toast(err.message);
       }
@@ -1009,6 +1169,9 @@ document.addEventListener('click', async (ev) => {
     }
     case 'import-data':
       document.querySelector('[data-import-file]')?.click();
+      break;
+    case 'import-replace-data':
+      document.querySelector('[data-import-replace-file]')?.click();
       break;
     case 'export-data': {
       try {
@@ -1266,6 +1429,19 @@ document.addEventListener('click', async (ev) => {
         onDone: (created) => { if (created) go(`#/field/${created.id}`); },
       });
       break;
+    case 'first-run-start':
+      if (store.fields.length) {
+        go(`#/task/new?field=${store.fields[0].id}`);
+      } else {
+        openFieldEditor({
+          onDone: (created) => { if (created) go(`#/task/new?field=${created.id}`); },
+        });
+      }
+      break;
+    case 'dismiss-first-run':
+      markFirstRunDone();
+      render();
+      break;
     case 'edit-field':
       openFieldEditor({
         fieldId: id,
@@ -1412,7 +1588,15 @@ document.addEventListener('click', async (ev) => {
       openMoveCopy({ taskIds: [...view.selected], onDone: () => { view.selected.clear(); render(); } });
       break;
     case 'bulk-complete': {
-      const ids = [...view.selected].filter((tid) => !taskOf(tid)?.completedAt);
+      const chosen = [...view.selected].filter((tid) => !taskOf(tid)?.completedAt);
+      const ids = chosen.filter((tid) => {
+        const p = stepProgress(tid);
+        return !p || p.done === p.total;
+      });
+      if (!ids.length) {
+        toast('Finish all steps before you complete a task.');
+        break;
+      }
       const snap = captureTasks(ids);
       const waiting = ids.flatMap((tid) => dependentsOf(tid).filter((d) => !taskOf(d)?.completedAt));
       if (waiting.length) {
@@ -1532,6 +1716,7 @@ document.addEventListener('click', async (ev) => {
     case 'save-task':
       await saveForm({
         afterSave: (taskId, fieldId) => {
+          if (!taskId) markFirstRunDone();
           markListScope(fieldId);
           go(`#/field/${fieldId}`);
         },
@@ -1565,6 +1750,11 @@ function markListScope(fieldId) {
 
 /** Completing is allowed even with open dependents, but the UI names them first (§7). */
 async function completeOrWarn(task) {
+  const p = stepProgress(task.id);
+  if (p && p.done < p.total) {
+    toast(`Finish all steps first: ${p.done} of ${p.total} done.`);
+    return false;
+  }
   const waiting = dependentsOf(task.id).map(taskOf).filter((t) => t && !t.completedAt);
   if (waiting.length) {
     const ok = await confirmAsync({
@@ -1585,11 +1775,12 @@ let lastTicked = null;
 document.addEventListener('change', (ev) => {
   // The priority slider saves on every move; this redraws once it is released.
   if (ev.target.closest('[data-priority-urgency]')) { render(); return; }
-  const importFile = ev.target.closest('[data-import-file]');
+  const importFile = ev.target.closest('[data-import-file], [data-import-replace-file]');
   if (importFile) {
     const file = importFile.files?.[0];
+    const replace = importFile.hasAttribute('data-import-replace-file');
     importFile.value = ''; // the same file can be picked again
-    startImport(file);
+    startImport(file, { replace });
     return;
   }
   // Picking a provider in the add form fills the model box with that provider's default.
@@ -1597,6 +1788,8 @@ document.addEventListener('change', (ev) => {
   if (providerSelect) {
     const box = providerSelect.form?.querySelector('[name="model"]');
     if (box) box.value = defaultModelOf(providerSelect.value);
+    updateKeyProviderWarning(providerSelect.form);
+    updateModelWarning(providerSelect.form);
   }
   if (ev.target.closest('[data-select-all]')) {
     if (ev.target.checked) visibleRows(view).forEach((t) => view.selected.add(t.id));
@@ -1635,6 +1828,10 @@ document.addEventListener('input', (ev) => {
     updatePriorityLabels();
     return;
   }
+  const keyInput = ev.target.closest('[data-action="add-key"] [name="key"]');
+  if (keyInput) { updateKeyProviderWarning(keyInput.form); return; }
+  const modelInput = ev.target.closest('[data-action="add-key"] [name="model"], [data-action="key-model"] [name="model"]');
+  if (modelInput) { updateModelWarning(modelInput.form); return; }
   const input = ev.target.closest('[data-input="search"]');
   if (!input) return;
   clearTimeout(searchTimer);
@@ -1669,6 +1866,7 @@ document.addEventListener('submit', async (ev) => {
   const modelForm = ev.target.closest('[data-action="key-model"]');
   if (modelForm) {
     ev.preventDefault();
+    if (!modelMatchesProvider(modelForm)) return;
     try {
       await keysApi.setModel(modelForm.dataset.id, modelForm.querySelector('[name="model"]')?.value.trim() || null);
       keysError = null;
@@ -1701,6 +1899,8 @@ document.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const secret = keyForm.querySelector('[name="key"]')?.value.trim();
     if (!secret) return;
+    if (!keyMatchesProvider(keyForm)) return;
+    if (!modelMatchesProvider(keyForm)) return;
     try {
       await keysApi.add({
         provider: keyForm.querySelector('[name="provider"]')?.value,
@@ -1775,6 +1975,7 @@ document.addEventListener('submit', async (ev) => {
   if (!title || !view.fieldId) return;
   try {
     await api.createTask({ fieldId: view.fieldId, title });
+    markFirstRunDone();
     input.value = '';
     render();
   } catch (err) {
@@ -2199,6 +2400,8 @@ async function boot() {
     announceReissue();
   }
   await load();
+  // Put changes saved offline back on screen before the sync pass sends them.
+  if (auth.signedIn) applyPendingChanges();
   // No fields means the reads were refused, not that every field is gone.
   if (store.fields.length) pruneSortKeys();
   // Show recap from local state only, before any sync pull.

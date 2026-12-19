@@ -1,5 +1,5 @@
 import {
-  store, aiApi, api, fieldOf, taskOf, stepsOf, openTasks, dependsOnOf, dependentsOf, isOpen, blockedInfo,
+  store, load, aiApi, fieldOf, taskOf, stepsOf, notesOf, openTasks, dependsOnOf, dependentsOf, isOpen, blockedInfo,
   formatDateTime, formatDuration, HORIZONS,
 } from './store.js';
 import { esc, toast, openDialog } from './ui.js';
@@ -343,6 +343,58 @@ function createRow(create, index) {
     </div>`;
 }
 
+/** One proposed new note on an existing task. */
+function noteAddRow(note, index) {
+  const task = taskOf(note.taskId);
+  if (!task) return '';
+  return `
+    <div class="ai-part">
+      <input type="checkbox" id="${esc(`ai-note-${index}`)}" data-note-add="${index}" checked>
+      <div class="ai-part-body">
+        <label class="small" for="${esc(`ai-note-${index}`)}">New note on ${esc(task.title)}</label>
+        <p class="small" style="margin:0">${esc(short(note.body, 300))}</p>
+        ${note.why ? `<p class="small muted" style="margin:0">${esc(note.why)}</p>` : ''}
+      </div>
+    </div>`;
+}
+
+/** One proposed note removal, with the note text so the person can judge it. */
+function noteDeleteRow(del) {
+  const note = store.notes.find((n) => n.id === del.id);
+  if (!note) return '';
+  const task = taskOf(note.taskId);
+  return `
+    <div class="ai-part">
+      <input type="checkbox" id="${esc(`ai-note-del-${del.id}`)}" data-note-delete-ai="${esc(del.id)}" checked>
+      <div class="ai-part-body">
+        <label class="small" for="${esc(`ai-note-del-${del.id}`)}">Remove note from ${esc(task?.title || 'Task')}</label>
+        <p class="small" style="margin:0">${esc(short(note.body, 200))}</p>
+        ${del.why ? `<p class="small muted" style="margin:0">${esc(del.why)}</p>` : ''}
+      </div>
+    </div>`;
+}
+
+/** One proposed field change with the values it replaces. */
+function fieldEditRow(edit) {
+  const field = fieldOf(edit.id);
+  if (!field) return '';
+  const bits = [];
+  if (edit.name && edit.name !== field.name) bits.push(`Name ${field.name} → ${edit.name}`);
+  if (edit.description && edit.description !== (field.description || '')) {
+    bits.push(`Description: ${short(edit.description, 160)}`);
+  }
+  if (!bits.length) return '';
+  return `
+    <div class="ai-part">
+      <input type="checkbox" id="${esc(`ai-field-${edit.id}`)}" data-field-edit="${esc(edit.id)}" checked>
+      <div class="ai-part-body">
+        <label class="small" for="${esc(`ai-field-${edit.id}`)}">Field ${esc(field.name)}</label>
+        <p class="small" style="margin:0">${esc(bits.join(' · '))}</p>
+        ${edit.why ? `<p class="small muted" style="margin:0">${esc(edit.why)}</p>` : ''}
+      </div>
+    </div>`;
+}
+
 function adviceHtml(draft) {
   const picks = draft.picks.map((pick) => {
     const task = taskOf(pick.id);
@@ -357,16 +409,26 @@ function adviceHtml(draft) {
   }).join('');
   const edits = (draft.edits || []).map(editRow).filter(Boolean).join('');
   const creates = (draft.creates || []).map(createRow).join('');
+  const noteAdds = (draft.notes || []).map(noteAddRow).filter(Boolean).join('');
+  const noteDeletes = (draft.noteDeletes || []).map(noteDeleteRow).filter(Boolean).join('');
+  const fieldEdits = (draft.fieldEdits || []).map(fieldEditRow).filter(Boolean).join('');
+  const hasSomething = picks || edits || creates || noteAdds || noteDeletes || fieldEdits;
   return `
     ${draft.answer ? `<p class="ai-answer">${esc(draft.answer)}</p>` : ''}
-    ${picks ? `<ol class="ai-picks">${picks}</ol>` : (creates ? '' : '<p class="small muted" style="margin:0">The model named no single task.</p>')}
+    ${picks ? `<ol class="ai-picks">${picks}</ol>` : (hasSomething ? '' : '<p class="small muted" style="margin:0">The model named no single task.</p>')}
     ${edits ? `
       <p class="small muted" style="margin:14px 0 6px">Suggested edits: tick the ones you agree with, then press Apply chosen. The answer is asked again after the change.</p>
       <div class="ai-parts">${edits}</div>` : ''}
     ${creates ? `
       <p class="small muted" style="margin:14px 0 6px">Suggested new tasks: tick the ones to add, then press Apply chosen.</p>
       <div class="ai-parts">${creates}</div>` : ''}
-    <p class="small muted" style="margin:8px 0 0">Open a task to act on it. Tick edits or new tasks, then press Apply chosen.</p>`;
+    ${noteAdds || noteDeletes ? `
+      <p class="small muted" style="margin:14px 0 6px">Suggested note changes: tick the ones you agree with, then press Apply chosen.</p>
+      <div class="ai-parts">${noteAdds}${noteDeletes}</div>` : ''}
+    ${fieldEdits ? `
+      <p class="small muted" style="margin:14px 0 6px">Suggested field changes: tick the ones you agree with, then press Apply chosen.</p>
+      <div class="ai-parts">${fieldEdits}</div>` : ''}
+    <p class="small muted" style="margin:8px 0 0">Open a task to act on it. Tick changes, notes or new tasks, then press Apply chosen.</p>`;
 }
 
 /**
@@ -413,13 +475,14 @@ export function openAiAdvice({ scope, providerName, openTask, onApplied, focus =
       dependsOn: dependsOnOf(t.id),
       waitingOn: dependentsOf(t.id).filter((id) => { const w = taskOf(id); return w && isOpen(w); }),
       steps: stepsOf(t.id).slice(0, 20).map((s) => ({ title: s.title, done: !!s.done })),
+      notes: notesOf(t.id).slice(0, 12).map((n) => ({ id: n.id, body: short(n.body, 200) })),
       description: t.description || '',
     }));
 
   const title = focus ? 'Ask AI' : 'Ask AI what to work on';
   openDialog({
     title,
-    sub: `${label}${focus ? ` · ${focus}` : ''} · ${tasks.length} open task${tasks.length === 1 ? '' : 's'}. Only their scores, dates, steps, descriptions and dependency links are sent, with your request and the field list.`,
+    sub: `${label}${focus ? ` · ${focus}` : ''} · ${tasks.length} open task${tasks.length === 1 ? '' : 's'}. Only their scores, dates, steps, notes, descriptions and dependency links are sent, with your request and the field list.`,
     wide: true,
     body: `
       <div class="stack" style="gap:10px">
@@ -462,12 +525,12 @@ export function openAiAdvice({ scope, providerName, openTask, onApplied, focus =
             prompt: askBox.value.trim(),
             context: { field: scope.kind === 'all' ? '' : label, focus },
             tasks: payload(),
-            fields: store.fields.map((f) => ({ id: f.id, name: f.name })),
+            fields: store.fields.map((f) => ({ id: f.id, name: f.name, description: f.description || '' })),
           });
           result.innerHTML = adviceHtml(out.draft);
           result.hidden = false;
           askBtn.textContent = 'Ask again';
-          const hasChanges = !!result.querySelector('[data-edit], [data-create]');
+          const hasChanges = !!result.querySelector('[data-edit], [data-create], [data-note-add], [data-note-delete-ai], [data-field-edit]');
           applyBtn.hidden = !hasChanges;
           if (applyAllBtn) applyAllBtn.hidden = !hasChanges;
         } catch (err) {
@@ -521,12 +584,16 @@ export function openAiAdvice({ scope, providerName, openTask, onApplied, focus =
         return payload;
       };
 
-      // Only the ticked edits and new tasks are saved, then the question is asked again.
+      // Only the ticked changes are sent, all in one request, then the question is asked again.
       const applyChanges = async ({ all = false } = {}) => {
         if (!out) return;
         const editBoxes = [...result.querySelectorAll('[data-edit]')].filter((box) => all || box.checked);
         const createBoxes = [...result.querySelectorAll('[data-create]')].filter((box) => all || box.checked);
-        if (!editBoxes.length && !createBoxes.length) {
+        const noteAddBoxes = [...result.querySelectorAll('[data-note-add]')].filter((box) => all || box.checked);
+        const noteDeleteBoxes = [...result.querySelectorAll('[data-note-delete-ai]')].filter((box) => all || box.checked);
+        const fieldBoxes = [...result.querySelectorAll('[data-field-edit]')].filter((box) => all || box.checked);
+        if (!editBoxes.length && !createBoxes.length && !noteAddBoxes.length
+          && !noteDeleteBoxes.length && !fieldBoxes.length) {
           showError('Tick at least one change to apply, or close.');
           return;
         }
@@ -536,27 +603,51 @@ export function openAiAdvice({ scope, providerName, openTask, onApplied, focus =
         applyBtn.textContent = 'Saving…';
         if (applyAllBtn) applyAllBtn.textContent = 'Saving…';
         try {
-          let saved = 0;
+          const body = { edits: [], creates: [], notes: [], noteDeletes: [], fieldEdits: [] };
           for (const box of editBoxes) {
             const edit = out.draft.edits?.find((e) => e.id === box.dataset.edit);
             const task = edit && taskOf(edit.id);
             if (!edit || !task) continue;
             const patch = editPayload(edit, task);
-            if (!Object.keys(patch).length) continue;
-            await api.updateTask(edit.id, patch);
-            saved += 1;
+            if (Object.keys(patch).length) body.edits.push({ id: edit.id, ...patch });
           }
-          let created = 0;
           for (const box of createBoxes) {
             const create = out.draft.creates?.[Number(box.dataset.create)];
-            if (!create || !fieldOf(create.fieldId)) continue;
-            await api.createTask(createPayload(create));
-            created += 1;
+            if (create && fieldOf(create.fieldId)) body.creates.push(createPayload(create));
           }
+          for (const box of noteAddBoxes) {
+            const note = out.draft.notes?.[Number(box.dataset.noteAdd)];
+            if (note && taskOf(note.taskId)) body.notes.push({ taskId: note.taskId, body: note.body });
+          }
+          for (const box of noteDeleteBoxes) {
+            const del = out.draft.noteDeletes?.find((n) => n.id === box.dataset.noteDeleteAi);
+            if (del && store.notes.some((n) => n.id === del.id)) body.noteDeletes.push({ id: del.id });
+          }
+          for (const box of fieldBoxes) {
+            const edit = out.draft.fieldEdits?.find((f) => f.id === box.dataset.fieldEdit);
+            const field = edit && fieldOf(edit.id);
+            if (!edit || !field) continue;
+            const patch = {};
+            if (edit.name) patch.name = edit.name;
+            if (edit.description) patch.description = edit.description;
+            if (Object.keys(patch).length) body.fieldEdits.push({ id: edit.id, ...patch });
+          }
+          const total = body.edits.length + body.creates.length + body.notes.length
+            + body.noteDeletes.length + body.fieldEdits.length;
+          if (!total) {
+            showError('Nothing in the ticked changes can be saved now. Ask again.');
+            return;
+          }
+          const resultData = await aiApi.apply(body);
+          const applied = resultData.applied || {};
+          await load();
           if (onApplied) onApplied();
           const parts = [];
-          if (saved) parts.push(`${saved} edit${saved === 1 ? '' : 's'} saved`);
-          if (created) parts.push(`${created} new task${created === 1 ? '' : 's'} added`);
+          if (applied.edits) parts.push(`${applied.edits} edit${applied.edits === 1 ? '' : 's'} saved`);
+          if (applied.creates) parts.push(`${applied.creates} new task${applied.creates === 1 ? '' : 's'} added`);
+          if (applied.notes) parts.push(`${applied.notes} note${applied.notes === 1 ? '' : 's'} added`);
+          if (applied.noteDeletes) parts.push(`${applied.noteDeletes} note${applied.noteDeletes === 1 ? '' : 's'} removed`);
+          if (applied.fieldEdits) parts.push(`${applied.fieldEdits} field${applied.fieldEdits === 1 ? '' : 's'} saved`);
           toast(`${parts.join(', ')} — asking again`);
           await ask();
         } catch (err) {

@@ -55,6 +55,22 @@ test('Ask AI keeps only valid task edits, step changes and new tasks', async (t)
                 { fieldId: 'fld-made-up', title: 'Wrong field' },
                 { fieldId: 'fld-1', title: '' },
               ],
+              notes: [
+                { taskId: 'tsk-1', why: 'Capture feedback', body: 'Ask for peer feedback.' },
+                { taskId: 'tsk-1', why: 'Duplicate', body: 'Ask for peer feedback.' },
+                { taskId: 'tsk-made-up', why: 'Bad task', body: 'Not allowed' },
+                { taskId: 'tsk-2', why: 'Empty', body: '   ' },
+              ],
+              noteDeletes: [
+                { id: 'note-1', why: 'Outdated note' },
+                { id: 'note-made-up', why: 'Bad note' },
+                { id: 'note-1', why: 'Duplicate' },
+              ],
+              fieldEdits: [
+                { id: 'fld-1', why: 'Clearer name', name: 'Work reviews', description: 'Reviews and grading.' },
+                { id: 'fld-made-up', why: 'Bad field', name: 'Nope' },
+                { id: 'fld-1', why: 'Duplicate', name: 'Ignored' },
+              ],
             }),
           },
         }],
@@ -77,10 +93,11 @@ test('Ask AI keeps only valid task edits, step changes and new tasks', async (t)
         field: 'Work',
         description: 'Annual review',
         steps: [{ title: 'Grade first performance', done: false }, { title: 'Grade second performance', done: true }],
+        notes: [{ id: 'note-1', body: 'Old note to remove' }],
       },
       { id: 'tsk-2', title: 'Book the room' },
     ],
-    fields: [{ id: 'fld-1', name: 'Work' }],
+    fields: [{ id: 'fld-1', name: 'Work', description: 'Old description' }],
   });
 
   const { draft } = result;
@@ -109,9 +126,17 @@ test('Ask AI keeps only valid task edits, step changes and new tasks', async (t)
   ], 'new task steps never start done');
 
   assert.equal(draft.picks.length, 1);
+
+  assert.deepEqual(draft.notes, [{ taskId: 'tsk-1', body: 'Ask for peer feedback.', why: 'Capture feedback' }]);
+  assert.deepEqual(draft.noteDeletes, [{ id: 'note-1', why: 'Outdated note' }]);
+  assert.deepEqual(draft.fieldEdits, [
+    { id: 'fld-1', why: 'Clearer name', name: 'Work reviews', description: 'Reviews and grading.' },
+  ]);
+
   const userPrompt = sent.messages[1].content;
   assert.match(userPrompt, /Fields:/);
-  assert.match(userPrompt, /- fld-1: Work/);
+  assert.match(userPrompt, /- fld-1: Work — description: Old description/);
   assert.match(userPrompt, /\[done\] Grade second performance/);
   assert.match(userPrompt, /description: Annual review/);
+  assert.match(userPrompt, /notes: note-1: Old note to remove/);
 });

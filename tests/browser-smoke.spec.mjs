@@ -25,7 +25,7 @@ const cookieHeader = (res, name) => res.headers.getSetCookie()
   .map((part) => part.split(';')[0])
   .find((part) => part.startsWith(`${name}=`));
 
-async function startServer() {
+async function startServer(extraEnv = {}) {
   const port = await freePort();
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mtf-browser-server-'));
   const child = spawn(process.execPath, ['server.js'], {
@@ -46,6 +46,7 @@ async function startServer() {
       POLAR_WEBHOOK_SECRET: '',
       RESEND_API_KEY: '',
       MAIL_FROM: '',
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -277,6 +278,31 @@ test('sign-in, sync notices, error state and the admin Action log', async ({ pag
   }
 });
 
+test('the first-run guide leads to one saved task and then hides', async ({ page }) => {
+  // A fresh server keeps the seeded demo fields in local mode.
+  const fresh = await startServer();
+  try {
+    await page.goto(`${fresh.base}/`);
+    const guide = page.locator('.first-run');
+    await expect(guide).toBeVisible();
+    await expect(guide).toContainText('Make one task yours');
+
+    await guide.getByRole('button', { name: 'Add my first task' }).click();
+    await expect(page).toHaveURL(/#\/task\/new/);
+    await page.locator('#title-input').fill('Buy milk');
+    await page.getByRole('button', { name: 'Save task' }).click();
+    await expect(page.getByText('Buy milk', { exact: true })).toBeVisible();
+
+    await page.goto(`${fresh.base}/#/fields`);
+    await expect(guide).toHaveCount(0);
+    await page.goto(`${fresh.base}/#/all`);
+    await expect(guide).toHaveCount(0);
+    await expect(page.getByText('Buy milk', { exact: true })).toBeVisible();
+  } finally {
+    await fresh.stop();
+  }
+});
+
 test('Settings shows legal links and the delete-account flow signs out', async ({ page }) => {
   const fresh = await startServer();
   const email = 'delete-ui@example.com';
@@ -307,6 +333,57 @@ test('Settings shows legal links and the delete-account flow signs out', async (
       const me = await res.json();
       return me.signedIn === false && me.local === true;
     })).toBe(true);
+  } finally {
+    await fresh.stop();
+  }
+});
+
+test('Billing explains the licence, activation and expiry before checkout', async ({ page }) => {
+  const checkout = 'https://example.com/checkout?product=pro';
+  const fresh = await startServer({ CHECKOUT_URL: checkout });
+  const email = 'billing-ui@example.com';
+  try {
+    const devLink = await devLinkFor(fresh.base, email);
+    await page.goto(devLink);
+    await page.goto(`${fresh.base}/#/settings?tab=billing`);
+
+    const billing = page.locator('.score-card').filter({ has: page.getByRole('heading', { name: 'Billing' }) });
+    await expect(billing).toContainText('No licence activated — your account is on Free.');
+    await expect(billing).toContainText('Your seats');
+    await expect(billing).toContainText(/Free plan:\s*\d+ of 1 device seat used/);
+    await expect(billing).toContainText('What a licence unlocks');
+    await expect(billing).toContainText('More device seats. Free covers one device; a Pro key carries its own seat count.');
+    await expect(billing).toContainText('What stays in Free mode');
+    await expect(billing).toContainText('All your fields, tasks, steps, notes, links and reminders stay.');
+    await expect(billing).toContainText('Free does not limit how many tasks you can add.');
+    await expect(billing).toContainText('How to activate your key');
+    await expect(billing).toContainText('Paste the key (it starts with FT1.) and click Activate.');
+    await expect(billing).toContainText('When it expires');
+    await expect(billing).toContainText('Extra devices are signed out. One device stays signed in.');
+    await expect(billing).toContainText('How to renew');
+    await expect(billing).toContainText('Licences do not renew by themselves.');
+    await expect(billing).toContainText('Buy a new key from the seller or on the Buy page.');
+    await expect(billing).toContainText('Checkout shows the price before you pay.');
+    await expect(billing.getByRole('link', { name: 'Open checkout' })).toHaveAttribute('href', checkout);
+
+    await billing.getByRole('button', { name: 'Activate a key' }).click();
+    const licenceCard = page.locator('.score-card').filter({ has: page.getByRole('heading', { name: 'Licence' }) });
+    await expect(page.locator('#license-key')).toBeVisible();
+    await expect(page.getByText('No licence on this account — the Free plan covers one device.')).toBeVisible();
+    await expect(page.getByText('Paste the full key, starting with FT1.')).toBeVisible();
+    await expect(licenceCard).toContainText('Your seats');
+    await expect(licenceCard).toContainText('What a licence unlocks');
+    await expect(licenceCard).toContainText('What stays in Free mode');
+    await expect(licenceCard).toContainText('When it expires');
+    await expect(licenceCard).toContainText('How to renew');
+    await expect(licenceCard).toContainText('Licences do not renew by themselves.');
+    await expect(licenceCard.getByRole('link', { name: 'Open checkout' })).toHaveAttribute('href', checkout);
+
+    await page.evaluate(() => { location.hash = '#/settings?tab=sync'; });
+    const devicesCard = page.locator('.score-card').filter({ has: page.getByRole('heading', { name: 'Devices' }) });
+    await expect(devicesCard).toContainText('Current plan: Free');
+    await expect(devicesCard).toContainText('When a licence ends, the account returns to Free with 1 device seat');
+    await expect(devicesCard.getByRole('button', { name: 'Licence and renewal' })).toBeVisible();
   } finally {
     await fresh.stop();
   }

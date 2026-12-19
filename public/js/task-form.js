@@ -397,7 +397,7 @@ export function taskFormHtml(nav) {
               <div class="field-row">
                 <label for="field-select">Field</label>
                 <select id="field-select" data-input="fieldId">
-                  ${store.fields.map((f) => `<option value="${f.id}" ${f.id === d.fieldId ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}
+                  ${store.fields.map((f) => `<option value="${f.id}" ${f.id === d.fieldId ? 'selected' : ''}>${f.emoji ? `${f.emoji} ` : ''}${esc(f.name)}</option>`).join('')}
                 </select>
               </div>
               <div class="field-row">
@@ -715,10 +715,12 @@ export async function saveForm(nav) {
     if (!ok) return;
   }
   try {
-    if (form.draft.id) await api.updateTask(form.draft.id, payload);
-    else await api.createTask(payload);
+    const out = form.draft.id ? await api.updateTask(form.draft.id, payload) : await api.createTask(payload);
     markClean();
     nav.afterSave(form.draft.id, form.draft.fieldId, form.ctx);
+    if (out?.conflict) toast('Another device changed this task. The newer version was kept.', { important: true });
+    else if (out?.rejected) toast('That change was not saved. Open Settings → Sync for details.', { important: true });
+    else if (out?.queued) toast('Saved on this device. It will sync when the connection returns.', { important: true });
   } catch (err) {
     toast(err.message);
   }
